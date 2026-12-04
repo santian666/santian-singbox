@@ -58,6 +58,10 @@ export function ExportNodesLinks(arg1) {
   return window['go']['main']['App']['ExportNodesLinks'](arg1);
 }
 
+export function HideWindow() {
+  return window['go']['main']['App']['HideWindow']();
+}
+
 export function ImportBackup() {
   return window['go']['main']['App']['ImportBackup']();
 }

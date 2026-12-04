@@ -1600,7 +1600,7 @@ var ia = ln((an, sn) => {
                 <select id="ruleSource"></select>
               </label>
 
-              <label class="switch">
+              <label class="switch hidden">
                 <input id="autoStart" type="checkbox" />
                 <span>开机自启动</span>
               </label>
@@ -2287,7 +2287,7 @@ var ia = ln((an, sn) => {
         <span id="faultAlertBadge" class="fault-alert-badge">防漏保护锁定中</span>
         <h2 id="faultAlertTitle">检测到代理故障</h2>
         <p id="faultAlertMessage"></p>
-        <span class="fault-alert-note">为保障您的真实网络环境不暴露，系统已阻止直连回退。请切换可用节点、重启内核或手动停止代理后关闭网页。</span>
+        <span id="faultAlertNote" class="fault-alert-note">为保障您的真实网络环境不暴露，系统已阻止直连回退。请切换可用节点、重启内核或手动停止代理后关闭网页。</span>
       </div>
       <div class="confirm-actions fault-alert-actions">
         <button id="faultAlertKeepLock" class="ghost" type="button">保持断网防漏</button>
@@ -2304,15 +2304,22 @@ var ia = ln((an, sn) => {
   </div>
 `;
 
-  const exclusiveProxyEntryIDs = ["systemProxy", "tunProxy", "appProxy"];
+  function hasEnabledAppProxyTargets(targets = (s.settings && s.settings.appProxyTargets) || []) {
+    return Array.isArray(targets) && targets.some((item) => item && item.path && item.enabled !== false);
+  }
   document.addEventListener(
     "change",
     (event) => {
       const target = event.target;
-      if (!target?.checked || !exclusiveProxyEntryIDs.includes(target.id)) return;
-      exclusiveProxyEntryIDs.forEach((id) => {
-        if (id !== target.id) document.getElementById(id).checked = false;
-      });
+      if (!target?.checked) return;
+      if (target.id === "systemProxy") {
+        if (c("tunProxy")) c("tunProxy").checked = false;
+        if (c("appProxy")) c("appProxy").checked = false;
+      } else if (target.id === "tunProxy") {
+        if (c("systemProxy")) c("systemProxy").checked = false;
+      } else if (target.id === "appProxy" && hasEnabledAppProxyTargets()) {
+        if (c("systemProxy")) c("systemProxy").checked = false;
+      }
     },
     true,
   );
@@ -2379,12 +2386,13 @@ var ia = ln((an, sn) => {
     if (!s.selectingNodeId) s.committedSelectedId = e.selectedId || "";
     const effectiveSelectedId = s.selectingNodeId || e.selectedId || "";
     if (s.selectingNodeId && e.selectedId === s.selectingNodeId) s.selectingNodeId = "";
+    const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
     const rb = c("runBadge");
     if (rb) {
       let badgeText = n ? "\u8FD0\u884C\u4E2D" : "\u672A\u8FD0\u884C";
-      if (hs === "local_offline") badgeText = "本机断网 · 防漏锁定";
-      else if (hs === "node_down") badgeText = "节点不可达 · 防漏锁定";
-      else if (hs === "core_down") badgeText = "内核异常 · 防漏锁定";
+      if (hs === "local_offline") badgeText = leakLockActive ? "本机断网 · 防漏锁定" : "本机断网";
+      else if (hs === "node_down") badgeText = leakLockActive ? "节点不可达 · 防漏锁定" : "节点不可达";
+      else if (hs === "core_down") badgeText = leakLockActive ? "内核异常 · 防漏锁定" : "内核异常";
       else if (hs === "degraded" && n) badgeText = e.networkHealthTitle || "延迟偏高";
       else if (cb) badgeText = "安全熔断中";
       const isFault = hs === "local_offline" || hs === "node_down" || hs === "core_down";
@@ -2400,17 +2408,26 @@ var ia = ln((an, sn) => {
     if (faultDlg) {
       const isHardFault = hs === "local_offline" || hs === "node_down" || hs === "core_down";
       if (isHardFault && fseq > s.lastAckedFaultSeq) {
+        const lockSuffix = leakLockActive ? " · 防漏锁定中" : "";
         const badgeEl = c("faultAlertBadge");
         if (badgeEl) {
           badgeEl.textContent =
             hs === "local_offline"
-              ? "本机物理网络中断 · 防漏锁定中"
+              ? "本机物理网络中断" + lockSuffix
               : hs === "core_down"
-                ? "sing-box 内核异常 · 防漏锁定中"
-                : "代理节点无响应 · 防漏锁定中";
+                ? "sing-box 内核异常" + lockSuffix
+                : "代理节点无响应" + lockSuffix;
         }
         if (c("faultAlertTitle")) c("faultAlertTitle").textContent = e.networkHealthTitle || "检测到代理故障";
         if (c("faultAlertMessage")) c("faultAlertMessage").textContent = e.networkHealthMessage || "";
+        if (c("faultAlertNote")) {
+          c("faultAlertNote").textContent = leakLockActive
+            ? "为保障您的真实网络环境不暴露，系统已保持断网防漏锁定。请切换可用节点、重启内核或手动停止代理。"
+            : "当前代理链路不可用，建议立即切换可用节点或重启内核恢复连接。";
+        }
+        if (c("faultAlertKeepLock")) {
+          c("faultAlertKeepLock").textContent = leakLockActive ? "保持断网防漏" : "稍后处理";
+        }
         faultDlg.classList.remove("hidden");
       } else if (!isHardFault) {
         faultDlg.classList.add("hidden");
@@ -2448,7 +2465,7 @@ var ia = ln((an, sn) => {
         Dn(e.groups || [], Ze(s.settings)),
         (c("systemProxy").checked = Boolean(s.settings.systemProxy)),
         (c("tunProxy").checked = Boolean(s.settings.tun)),
-        (c("ruleSource").value = s.settings.ruleSource || "sagernet"),
+        (c("ruleSource").value = s.settings.ruleSource || "loyalsoldier"),
         (c("autoStart").checked = !1),
         c("circuitBreaker") && (c("circuitBreaker").checked = s.settings.circuitBreaker !== !1),
         c("faultPopupOnHidden") && (c("faultPopupOnHidden").checked = s.settings.faultPopupOnHidden !== !1),
@@ -3218,12 +3235,10 @@ var ia = ln((an, sn) => {
     const o = c("proxyMapList"),
       u = o.querySelector(".proxy-map-table-wrap");
     u && (s.proxyMapScrollTop = u.scrollTop);
-    if (!Ze().length) {
-      ((s.proxyMapScrollTop = 0), (o.className = "proxy-map-list empty"), (o.textContent = "请选择映射分组"));
-      return;
-    }
     if (!r.length) {
-      ((s.proxyMapScrollTop = 0), (o.className = "proxy-map-list empty"), (o.textContent = "所选分组暂无节点"));
+      ((s.proxyMapScrollTop = 0),
+        (o.className = "proxy-map-list empty"),
+        (o.textContent = Ze().length ? "所选分组暂无节点" : "暂无节点"));
       return;
     }
     ((o.className = "proxy-map-list"),
@@ -3849,19 +3864,17 @@ var ia = ln((an, sn) => {
   }
   function ar(e) {
     const t = Ze();
-    return t.length ? (e || []).filter((n) => t.includes(n.groupId || "default")) : [];
+    return t.length ? (e || []).filter((n) => t.includes(n.groupId || "default")) : e || [];
   }
   function it(e) {
     var n;
     const t = Number(((n = s.settings) == null ? void 0 : n.proxyMapStartPort) || 52001),
-      a = Ze();
-    if (!a.length) return [];
-    return (e || [])
-      .filter((r) => a.includes(r.groupId || "default"))
-      .map((r, i) => {
-        const o = t + i;
-        return { node: r, port: o, address: `127.0.0.1:${o}` };
-      });
+      a = Ze(),
+      list = a.length ? (e || []).filter((r) => a.includes(r.groupId || "default")) : e || [];
+    return list.map((r, i) => {
+      const o = t + i;
+      return { node: r, port: o, address: `127.0.0.1:${o}` };
+    });
   }
   function sr(e) {
     return it(e).map((t) => t.address).join(`
@@ -5722,9 +5735,9 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       appProxy: c("appProxy").checked,
       appProxyTargets: Kt(s.settings.appProxyTargets || []),
       ruleSource: c("ruleSource").value,
-      autoUpdateRules: !1,
+      autoUpdateRules: Boolean(s.settings && s.settings.autoUpdateRules),
       ruleUpdateInterval: "168h",
-      fakeDns: !1,
+      fakeDns: Boolean(s.settings && s.settings.fakeDns),
       autoStart: !1,
       circuitBreaker: c("circuitBreaker") ? c("circuitBreaker").checked : !0,
       faultPopupOnHidden: c("faultPopupOnHidden") ? c("faultPopupOnHidden").checked : !0,
@@ -5759,7 +5772,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   function Gt(e, t) {
     const n = c("proxyMapGroupText");
     if (!t.length) {
-      n.textContent = "请选择分组";
+      n.textContent = "全部分组";
       return;
     }
     if (t.length === 1) {
@@ -5877,8 +5890,8 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   }
   function qr(e, t) {
     const n = [],
-      a = Boolean(e.systemProxy || e.tun || e.proxyMap || e.appProxy),
-      r = Boolean(t.systemProxy || t.tun || t.proxyMap || t.appProxy);
+      a = Boolean(e.systemProxy || e.tun || e.proxyMap || (e.appProxy && hasEnabledAppProxyTargets(e.appProxyTargets))),
+      r = Boolean(t.systemProxy || t.tun || t.proxyMap || (t.appProxy && hasEnabledAppProxyTargets(t.appProxyTargets)));
     return (
       !a && r && n.push("\u4EE3\u7406\u5DF2\u5F00\u542F"),
       a && !r && n.push("\u4EE3\u7406\u5DF2\u5173\u95ED"),
@@ -5888,7 +5901,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       xe(n, e.proxyMap, t.proxyMap, "代理映射"),
       xe(n, Boolean(e.proxyMapDetour), Boolean(t.proxyMapDetour), "前置代理链"),
       xe(n, e.appProxy, t.appProxy, "全局代理应用"),
-      xe(n, e.autoStart !== !1, t.autoStart !== !1, "开机自启动"),
+      xe(n, Boolean(e.autoStart), Boolean(t.autoStart), "开机自启动"),
       xe(n, e.circuitBreaker !== !1, t.circuitBreaker !== !1, "智能分流熔断"),
       xe(n, e.faultPopupOnHidden !== !1, t.faultPopupOnHidden !== !1, "隐藏故障弹窗"),
       xe(n, Boolean(e.autoFailover), Boolean(t.autoFailover), "自动切换"),
@@ -5934,9 +5947,16 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         P("该目标已在列表中");
         return;
       }
-      ((s.settings.appProxyTargets = [...n, t]), (c("appProxy").checked = !0), Ke(s.settings.appProxyTargets));
+      ((s.settings.appProxyTargets = [...n, t]),
+        (c("appProxy").checked = !0),
+        c("systemProxy") && (c("systemProxy").checked = !1),
+        Ke(s.settings.appProxyTargets));
       const a = lt();
-      (await Pt(a), (s.settings = a), P("\u5168\u5C40\u6D41\u91CF\u5217\u8868\u5DF2\u66F4\u65B0"));
+      try {
+        (await Pt(a), (s.settings = a), P("\u5168\u5C40\u6D41\u91CF\u5217\u8868\u5DF2\u66F4\u65B0"));
+      } catch (r) {
+        if (!(await handleAdminRestartRequired(r, a))) throw r;
+      }
     });
   }
   function Gr(e, t) {
@@ -6025,14 +6045,20 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         (c("tunProxy").checked && (c("systemProxy").checked = !1), ue(250));
       }),
       c("systemProxy").addEventListener("change", () => {
-        (c("systemProxy").checked && (c("tunProxy").checked = !1), ue(250));
+        (c("systemProxy").checked && ((c("tunProxy").checked = !1), (c("appProxy").checked = !1), Ke(s.settings.appProxyTargets || [])), ue(250));
       }),
       c("proxyMap").addEventListener("change", () => {
         ue(0);
       }),
       we("proxyMapDetour"),
       c("appProxy").addEventListener("change", () => {
-        (Ke(s.settings.appProxyTargets || []), ue(0));
+        const targets = s.settings.appProxyTargets || [];
+        Ke(targets);
+        if (c("appProxy").checked && !hasEnabledAppProxyTargets(targets)) {
+          P("请先选择要接管的应用或文件夹");
+          return;
+        }
+        ue(0);
       }),
       we("ruleSource"),
       we("autoStart"),
@@ -6283,7 +6309,8 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         c("faultAlertKeepLock").addEventListener("click", () => {
           s.lastAckedFaultSeq = Number(s.lastState?.networkFaultSeq || s.lastAckedFaultSeq || 0);
           c("faultAlertDialog")?.classList.add("hidden");
-          P("已保持断网防漏锁定，保护真实环境不暴露");
+          const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
+          P(leakLockActive ? "已保持断网防漏锁定，保护真实环境不暴露" : "已关闭故障提醒弹窗");
         }),
       c("connectionSearch").addEventListener("input", (e) => {
         var t;

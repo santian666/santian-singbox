@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1354,5 +1356,285 @@ func TestSystemProxyAndTunAntiLeakAndStealthConfigPassesRealSingBox(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+func TestAuditV36_AppProxyOnlyNeverTriggersWholeMachineNetshKillSwitch(t *testing.T) {
+	fake := &fakeWFPBackend{}
+	resetWFPTestState(t, fake, true)
+	defer resetFirewallMocks()
+
+	netshCalls := 0
+	runFirewallCommand = func(name string, args ...string) (string, error) {
+		netshCalls++
+		return "", nil
+	}
+
+	tempRoot := t.TempDir()
+	app := &App{
+		root:    tempRoot,
+		manager: &SingBoxManager{corePath: filepath.Join(tempRoot, "bin", "sing-box.exe")},
+	}
+	settings := Settings{
+		Tun:      false,
+		AppProxy: true,
+		AppProxyTargets: []AppProxyTarget{
+			{ID: "ads", Type: "app", Path: `C:\Program Files\AdsPower\AdsPower.exe`, Enabled: true},
+		},
+		CircuitBreaker: true,
+	}
+	app.enableTunKillSwitchIfConfigured(settings)
+	if netshCalls != 0 {
+		t.Fatalf("AppProxy-only mode must NEVER invoke whole-machine netsh BlockOutbound, got %d calls", netshCalls)
+	}
+	if isKillSwitchActive() || isWFPKillSwitchActive() {
+		t.Fatalf("AppProxy-only mode must not activate whole-machine killswitch (netsh=%v, wfp=%v)", isKillSwitchActive(), isWFPKillSwitchActive())
+	}
+}
+
+func TestAuditV36_AppProxyOnlyDoesNotForceFakeDNSAndPassesSingBoxCheck(t *testing.T) {
+	realCore, _ := filepath.Abs(filepath.Join("bin", "sing-box.exe"))
+	node := Node{
+		ID:      "node-vless-1",
+		Name:    "US Node",
+		Type:    "vless",
+		Address: "203.0.113.25",
+		Port:    443,
+		Outbound: map[string]interface{}{
+			"type":        "vless",
+			"server":      "203.0.113.25",
+			"server_port": 443,
+			"uuid":        "11111111-1111-1111-1111-111111111111",
+			"tls": map[string]interface{}{
+				"enabled":     true,
+				"server_name": "example.com",
+			},
+		},
+	}
+	for _, mode := range []string{"rule", "global"} {
+		t.Run(mode, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			settings := defaultSettings()
+			settings.Mode = mode
+			settings.RuleSource = ruleSourceBuiltin
+			settings.Tun = false
+			settings.SystemProxy = false
+			settings.AppProxy = true
+			settings.AppProxyTargets = []AppProxyTarget{
+				{ID: "ads", Type: "app", Path: `C:\Program Files\AdsPower\AdsPower.exe`, Enabled: true},
+			}
+			cfg, err := BuildSingBoxConfig(PersistState{
+				SelectedID: node.ID,
+				Nodes:      []Node{node},
+				Settings:   settings,
+			}, node, filepath.Join(tmpDir, "cache.db"))
+			if err != nil {
+				t.Fatalf("BuildSingBoxConfig failed: %v", err)
+			}
+			if isConfigFakeDNSEnabled(cfg) {
+				t.Fatal("AppProxy-only mode must NOT force FakeDNS (would poison non-targeted apps with 198.18.0.0/15)")
+			}
+			cfgPath := filepath.Join(tmpDir, "cfg.json")
+			raw, err := json.MarshalIndent(cfg, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewSingBoxManager(tmpDir, realCore, cfgPath, filepath.Join(tmpDir, "cache.db"), nil)
+			if err := mgr.ValidateRuntimeSettings(settings); err != nil {
+				t.Fatalf("ValidateRuntimeSettings failed in %s mode: %v", mode, err)
+			}
+			if fileExists(realCore) {
+				cmd := exec.Command(realCore, "check", "-c", cfgPath)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("sing-box check failed in %s mode: %v\n%s", mode, err, string(out))
+				}
+			}
+		})
+	}
+}
+
+func TestAuditV36_ProxyMapPrecedesAppProxyAndScopesAppProxyToTunIn(t *testing.T) {
+	state := testConfigState("rule")
+	state.Settings.ProxyMap = true
+	state.Settings.ProxyMapStartPort = 52001
+	state.Settings.AppProxy = true
+	state.Settings.AppProxyTargets = []AppProxyTarget{
+		{ID: "ads", Type: "app", Path: `C:\Program Files\AdsPower\AdsPower.exe`, Enabled: true},
+	}
+	cfg, err := BuildSingBoxConfig(state, state.Nodes[0], "")
+	if err != nil {
+		t.Fatalf("BuildSingBoxConfig failed: %v", err)
+	}
+	rules := configRules(cfg["route"].(map[string]interface{})["rules"])
+	proxyMapIdx := -1
+	appProxyIdx := -1
+	for idx, r := range rules {
+		if r["outbound"] == "proxy-map-out-1" {
+			proxyMapIdx = idx
+		}
+		if r["outbound"] == "proxy" && len(configStringValues(r["process_path"])) > 0 {
+			appProxyIdx = idx
+			if !stringSlicesEqual(configStringValues(r["inbound"]), []string{"tun-in"}) {
+				t.Fatalf("AppProxy route rule must be scoped to inbound=[tun-in], got %v", r["inbound"])
+			}
+		}
+	}
+	if proxyMapIdx < 0 || appProxyIdx < 0 || proxyMapIdx >= appProxyIdx {
+		t.Fatalf("ProxyMap route (%d) must precede AppProxy route (%d)", proxyMapIdx, appProxyIdx)
+	}
+}
+
+func TestAuditV36_WireGuardSingleNodeDelayConfigPassesSingBoxCheck(t *testing.T) {
+	wgKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	wgPeer := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	wgNode := Node{
+		ID:      "wg-1",
+		Name:    "WG Node",
+		Type:    "wireguard",
+		Address: "162.159.192.1",
+		Port:    2408,
+		Outbound: map[string]interface{}{
+			"type":            "wireguard",
+			"server":          "162.159.192.1",
+			"server_port":     2408,
+			"local_address":   []string{"172.16.0.2/32"},
+			"private_key":     wgKey,
+			"peer_public_key": wgPeer,
+		},
+	}
+	cfg := buildDelayConfigWithUpstreamAndDNS(wgNode, 34567, 0, "223.5.5.5")
+	if _, ok := cfg["endpoints"]; !ok {
+		t.Fatalf("expected WireGuard single-node delay config to emit endpoints array for sing-box 1.14+: %v", cfg)
+	}
+	dns := cfg["dns"].(map[string]interface{})
+	if dns["final"] != "direct-dns" {
+		t.Fatalf("expected single-node delay config to use direct-dns instead of FakeIP-prone local DNS, got %v", dns["final"])
+	}
+	realCore, _ := filepath.Abs(filepath.Join("bin", "sing-box.exe"))
+	if fileExists(realCore) {
+		tmpPath := filepath.Join(t.TempDir(), "wg-delay.json")
+		raw, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tmpPath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(realCore, "check", "-c", tmpPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sing-box 1.14.7 check rejected single-node WireGuard delay config: %v\n%s", err, string(out))
+		}
+	}
+}
+
+func TestAuditV36_RequestDelayRejectsProxyAuthAnd5xx(t *testing.T) {
+	for _, code := range []int{http.StatusProxyAuthRequired, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		_, err := requestDelay(context.Background(), srv.Client(), srv.URL)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("requestDelay must reject HTTP %d error responses", code)
+		}
+	}
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer okSrv.Close()
+	if delay, err := requestDelay(context.Background(), okSrv.Client(), okSrv.URL); err != nil || delay <= 0 {
+		t.Fatalf("requestDelay should accept HTTP 204: delay=%d err=%v", delay, err)
+	}
+}
+
+func TestAuditV36_ExternalProxyPurgesFakeIPAndBootstrapDirectDNS(t *testing.T) {
+	cleaned := normalizeExternalProxyIPs([]string{"198.18.0.42", "198.19.1.5", "172.19.0.2", "203.0.113.9"})
+	if !stringSlicesEqual(cleaned, []string{"203.0.113.9"}) {
+		t.Fatalf("normalizeExternalProxyIPs must purge FakeIP and TUN subnet IPs, got %v", cleaned)
+	}
+	if err := validateExternalProxyEndpoints([]ExternalProxyEndpoint{{Host: "198.18.0.99", Port: 1080, Enabled: true}}); err == nil {
+		t.Fatal("validateExternalProxyEndpoints must reject FakeIP host")
+	}
+	state := testConfigState("rule")
+	state.Settings.ExternalProxyEndpoints = []ExternalProxyEndpoint{
+		{Host: "ext-socks.example.com", Port: 1080, Enabled: true, ResolvedIPs: []string{"203.0.113.9"}},
+	}
+	cfg, err := BuildSingBoxConfig(state, state.Nodes[0], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsRules := configRules(cfg["dns"].(map[string]interface{})["rules"])
+	foundBootstrap := false
+	for _, r := range dnsRules {
+		if r["server"] == "direct-dns" && stringSliceContains(configStringValues(r["domain"]), "ext-socks.example.com") {
+			foundBootstrap = true
+			break
+		}
+	}
+	if !foundBootstrap {
+		t.Fatal("expected enabled ExternalProxyEndpoint domain to be included in direct-dns bootstrap rule")
+	}
+}
+
+func TestAuditV36_SaveSettingsOfflineCoreDownDoesNotRollbackUserEscape(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := NewStore(filepath.Join(tmpDir, "state.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := Node{
+		ID:      "n1",
+		Name:    "Broken Node",
+		Type:    "socks",
+		Address: "127.0.0.1",
+		Port:    1080,
+		Outbound: map[string]interface{}{
+			"type":        "socks",
+			"server":      "127.0.0.1",
+			"server_port": 1080,
+		},
+	}
+	if err := store.ReplaceNodes([]Node{node}, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	initial := defaultSettings()
+	initial.SystemProxy = true
+	initial.CircuitBreaker = true
+	initial.MixedPort = 20808
+	if err := store.UpdateSettings(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point corePath to a missing binary so manager.Start fails (simulating core_down state).
+	app := &App{
+		root:    tmpDir,
+		store:   store,
+		manager: NewSingBoxManager(tmpDir, filepath.Join(tmpDir, "missing-sing-box.exe"), filepath.Join(tmpDir, "cfg.json"), filepath.Join(tmpDir, "cache.db"), NewLogger(filepath.Join(tmpDir, "app.log"))),
+		logger:  NewLogger(filepath.Join(tmpDir, "app.log")),
+	}
+	escaped := store.Snapshot().Settings
+	escaped.CircuitBreaker = false
+	escaped.MixedPort = 21808
+	if err := app.SaveSettings(escaped); err == nil {
+		t.Fatal("expected SaveSettings to report start failure when core binary is missing")
+	}
+	after := store.Snapshot().Settings
+	if after.CircuitBreaker {
+		t.Fatal("SaveSettings rolled back CircuitBreaker=false to true during core_down recovery attempt")
+	}
+	if after.MixedPort != 21808 {
+		t.Fatalf("SaveSettings rolled back MixedPort=%d instead of keeping user's updated port 21808", after.MixedPort)
+	}
+}
+
+func TestAuditV36_TunConnectivityProbeURLsExcludeDirectDomesticHosts(t *testing.T) {
+	for _, u := range tunConnectivityProbeURLs {
+		lower := strings.ToLower(u)
+		if strings.Contains(lower, "msftconnecttest") || strings.Contains(lower, "msftncsi") || strings.HasSuffix(lower, ".cn") {
+			t.Fatalf("tunConnectivityProbeURLs must not contain direct-routed URL %q (causes false-positive pass when proxy node is dead)", u)
+		}
 	}
 }

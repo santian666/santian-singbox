@@ -60,7 +60,7 @@ func main() {
 			return
 		}
 		if !ok {
-			if isRunAsAdmin() {
+			if isRunAsAdmin() && (hasRestartArg() || hasArg(adminTunHandoffArg)) {
 				if err := quitExistingInstanceForAdminStart(8 * time.Second); err == nil {
 					ok, err = acquireSingleInstanceLock()
 					if err == nil && ok {

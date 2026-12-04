@@ -547,7 +547,7 @@ func buildBatchDelayConfigWithOwners(nodes []Node, ports []int, upstreamPort int
 			"listen":      "127.0.0.1",
 			"listen_port": ports[index],
 		})
-		outbound := sanitizeOutboundForSingBox(node.Outbound)
+		outbound := applyOutboundStealthDefaults(sanitizeOutboundForSingBox(node.Outbound))
 		outbound["tag"] = outboundTag
 		if upstreamPort > 0 && outboundSupportsDetour(outbound) {
 			outbound["detour"] = "upstream"

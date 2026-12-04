@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -217,6 +218,7 @@ func (a *App) startup(ctx context.Context) {
 		a.logger.Info("异常退出清理 watchdog 已启动")
 	}
 	a.startQuitSignalWatcher()
+	a.startActivateSignalWatcher()
 	a.startShutdownSignalWatcher()
 	a.startTrafficWatcher()
 	a.startProxyHealthWatcher()
@@ -664,6 +666,10 @@ func (a *App) beforeClose(ctx context.Context) (hide bool) {
 	}
 	a.hideWindow()
 	return true
+}
+
+func (a *App) HideWindow() {
+	a.hideWindow()
 }
 
 func (a *App) State() (result RuntimeState) {
@@ -1701,10 +1707,17 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 		restoreErr := a.manager.Restart(previous, effectiveTun(previous.Settings))
 		if restoreErr != nil {
 			a.enableTunKillSwitchIfConfigured(previous.Settings)
+			if !isFullLeakLockActive(previous.Settings) {
+				_ = disableWFPKillSwitch(a.logger)
+			}
+			msg := fmt.Sprintf("恢复原节点代理失败：%v。请点击「立即重启内核」或切换节点恢复。", restoreErr)
+			if isFullLeakLockActive(previous.Settings) {
+				msg = fmt.Sprintf("恢复原节点代理失败：%v。真实网络已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", restoreErr)
+			}
 			a.setNetworkHealth(
 				"core_down",
-				"节点同步与回滚失败（防漏保护生效中）",
-				fmt.Sprintf("恢复原节点代理失败：%v。真实网络已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", restoreErr),
+				"节点同步与回滚失败"+leakLockTitleSuffix(previous.Settings),
+				msg,
 				true,
 			)
 			return fmt.Errorf("%s：%v；恢复原节点代理失败：%w", stepDesc, cause, restoreErr)
@@ -2680,9 +2693,6 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		return nil
 	}
 	if a.manager.Running() {
-		if !canApplySettingsWhileRunning(current, settings) {
-			return errors.New("运行中只能修改系统代理、TUN、规则/全局模式和自定义直连域名，请先停止后再修改其他设置")
-		}
 		if !shouldRunProxy(settings) {
 			if err := a.store.UpdateSettings(settings); err != nil {
 				return err
@@ -2706,10 +2716,15 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 			a.emitState()
 			return sysProxyErr
 		}
+		if !canApplySettingsWhileRunning(current, settings) {
+			return errors.New("运行中只能修改系统代理、TUN、规则/全局模式和自定义直连域名，请先停止后再修改其他设置")
+		}
 		if err := a.store.UpdateSettings(settings); err != nil {
 			return err
 		}
-		state.Settings = settings
+		state = a.store.Snapshot()
+		settings = state.Settings
+		normalizeSettings(&settings)
 		restartNeeded := needsRestartForRunningSettings(current, settings)
 		if runtime.GOOS == "windows" && current.SystemProxy != settings.SystemProxy && !restartNeeded {
 			if settings.SystemProxy {
@@ -2792,26 +2807,40 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 	if err := a.store.UpdateSettings(settings); err != nil {
 		return err
 	}
+	state = a.store.Snapshot()
+	settings = state.Settings
+	normalizeSettings(&settings)
 	a.logger.Info("设置已保存：模式=%s，系统代理=%v，TUN=%v，防泄露熔断=%v，端口=%d，代理映射=%v，映射起始端口=%d，应用接管=%v，规则源=%s，FakeDNS=%v，自启动=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.CircuitBreaker, settings.MixedPort, settings.ProxyMap, settings.ProxyMapStartPort, settings.AppProxy, settings.RuleSource, settings.FakeDNS, settings.AutoStart)
 	if shouldRunProxy(settings) {
 		a.logger.Info("设置要求开启代理入口，开始启动 sing-box：模式=%s，系统代理=%v，TUN=%v，代理映射=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.ProxyMap)
-		state.Settings = settings
+		handleOfflineStartFailure := func(cause error) error {
+			if shouldRunProxy(previousState.Settings) {
+				if !(settings.Tun && settings.CircuitBreaker) {
+					a.disableAllKillSwitches()
+				} else {
+					a.enableTunKillSwitchIfConfigured(settings)
+				}
+				a.emitState()
+				return cause
+			}
+			return a.rollbackSettingsAfterApplyFailure(previousState, cause)
+		}
 		if !stateHasSelectedNode(state) {
 			a.logger.Error("启动失败：请先选择节点")
-			return a.rollbackSettingsAfterApplyFailure(previousState, errors.New("请先选择节点"))
+			return handleOfflineStartFailure(errors.New("请先选择节点"))
 		}
 		if err := a.manager.CleanupStale(); err != nil {
 			a.logger.Error("清理残留内核失败：%v", err)
-			return a.rollbackSettingsAfterApplyFailure(previousState, err)
+			return handleOfflineStartFailure(err)
 		}
 		if err := a.prepareStartupPorts(state); err != nil {
 			a.logger.Error("启动失败：%v", err)
-			return a.rollbackSettingsAfterApplyFailure(previousState, err)
+			return handleOfflineStartFailure(err)
 		}
 		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		if err := a.manager.Start(state); err != nil {
 			a.logger.Error("启动失败：%v", err)
-			return a.rollbackSettingsAfterApplyFailure(previousState, err)
+			return handleOfflineStartFailure(err)
 		}
 		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		_ = disableKillSwitch(a.root, a.logger)
@@ -2925,7 +2954,14 @@ func (a *App) restoreProxyState(previous PersistState) error {
 	}
 	if err != nil {
 		a.enableTunKillSwitchIfConfigured(previous.Settings)
-		a.setNetworkHealth("core_down", "代理回滚失败（防漏保护生效中）", fmt.Sprintf("恢复切换前代理失败：%v。真实网络已被锁定防漏，请检查节点或重启内核。", err), true)
+		if !isFullLeakLockActive(previous.Settings) {
+			_ = disableWFPKillSwitch(a.logger)
+		}
+		msg := fmt.Sprintf("恢复切换前代理失败：%v。请检查节点或重启内核。", err)
+		if isFullLeakLockActive(previous.Settings) {
+			msg = fmt.Sprintf("恢复切换前代理失败：%v。真实网络已被锁定防漏，请检查节点或重启内核。", err)
+		}
+		a.setNetworkHealth("core_down", "代理回滚失败"+leakLockTitleSuffix(previous.Settings), msg, true)
 		return fmt.Errorf("恢复切换前代理失败：%w", err)
 	}
 	a.syncAlwaysOnWFPKillSwitch(previous.Settings)
@@ -3090,14 +3126,40 @@ func (a *App) syncRuntimeNodeList(previous, state PersistState, reason string) e
 	}
 	a.persistTraffic()
 	if len(state.Nodes) == 0 {
+		cleanupTun := effectiveTun(previous.Settings)
 		if err := a.manager.Stop(); err != nil {
 			a.logger.Error("%s失败：%v", reason, err)
-			a.emitState()
-			return err
+			_ = a.manager.CleanupStale()
 		}
+		if a.store != nil {
+			_ = a.store.RestoreSelectedNode("")
+		}
+		a.disableAllKillSwitches()
+		_ = a.disableStoredProxyEntrances(reason)
+		a.cleanupProxyResiduals(cleanupTun)
 		a.resetTrafficTracking()
-		a.logger.Info("%s：已无可用节点，代理已停止", reason)
+		a.clearNetworkHealth()
+		a.clearExitInfo()
+		a.logger.Info("%s：已无可用节点，代理及防漏拦截已同步停止", reason)
 		return nil
+	}
+	if !stateHasSelectedNode(state) {
+		fallbackID := state.Nodes[0].ID
+		if prevNode, ok := findSelectedNode(previous.Nodes, previous.SelectedID); ok {
+			prevGroup := normalizeGroupID(prevNode.GroupID)
+			for _, candidate := range state.Nodes {
+				if normalizeGroupID(candidate.GroupID) == prevGroup {
+					fallbackID = candidate.ID
+					break
+				}
+			}
+		}
+		if err := a.store.SelectNode(fallbackID); err != nil {
+			a.logger.Error("%s自动切换备选节点失败：%v", reason, err)
+		} else {
+			state = a.store.Snapshot()
+			a.logger.Info("%s：原选中节点已删除，已自动选中 [%s]", reason, selectedNodeLogName(state.Nodes, fallbackID))
+		}
 	}
 	if !nodeListAffectsRunningConfig(previous, state) {
 		a.logger.Info("%s：当前运行配置未受影响，跳过重启", reason)
@@ -3131,6 +3193,12 @@ func (a *App) syncRuntimeNodeList(previous, state PersistState, reason string) e
 		return err
 	}
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
+	if previous.SelectedID != state.SelectedID {
+		a.refreshEnvironmentOnSwitch(effectiveTun(settings) || settings.FakeDNS)
+		if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
+			a.verifyActiveExitIPAsync(state.SelectedID, node, settings.MixedPort)
+		}
+	}
 	a.logger.Info("%s完成", reason)
 	return nil
 }
@@ -3516,18 +3584,26 @@ func (a *App) startLocked() error {
 	if err := a.prepareStartupPorts(state); err != nil {
 		a.logger.Error("启动失败：%v", err)
 		a.enableTunKillSwitchIfConfigured(state.Settings)
-		a.setNetworkHealth("core_down", "代理端口被占用（防漏保护生效中）", fmt.Sprintf("启动失败：%v。已保持防漏保护，请释放端口后重试。", err), true)
+		msg := fmt.Sprintf("启动失败：%v。请释放端口后重试。", err)
+		if isFullLeakLockActive(state.Settings) {
+			msg = fmt.Sprintf("启动失败：%v。已保持防漏保护，请释放端口后重试。", err)
+		}
+		a.setNetworkHealth("core_down", "代理端口被占用"+leakLockTitleSuffix(state.Settings), msg, true)
 		return err
 	}
 	a.syncAlwaysOnWFPKillSwitch(state.Settings)
 	if err := a.manager.Start(state); err != nil {
 		a.logger.Error("启动失败：%v", err)
-		if !(effectiveTun(state.Settings) && state.Settings.CircuitBreaker) {
+		if !isFullLeakLockActive(state.Settings) {
 			_ = disableWFPKillSwitch(a.logger)
 		}
 		a.enableTunKillSwitchIfConfigured(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
-		a.setNetworkHealth("core_down", "代理内核启动失败（防漏保护生效中）", fmt.Sprintf("sing-box 启动失败：%v。已保持断网防漏锁定，请切换节点或检查配置后重试。", err), true)
+		msg := fmt.Sprintf("sing-box 启动失败：%v。请切换节点或检查配置后重试。", err)
+		if isFullLeakLockActive(state.Settings) {
+			msg = fmt.Sprintf("sing-box 启动失败：%v。已保持断网防漏锁定，请切换节点或检查配置后重试。", err)
+		}
+		a.setNetworkHealth("core_down", "代理内核启动失败"+leakLockTitleSuffix(state.Settings), msg, true)
 		return err
 	}
 	a.syncAlwaysOnWFPKillSwitch(state.Settings)
@@ -3742,10 +3818,17 @@ func (a *App) ensureProxyHealth(reason string) {
 		shouldAlert := !a.isQuitting() && shouldRunProxy(latest.Settings) && stateHasSelectedNode(latest) && !a.manager.Running()
 		if shouldAlert {
 			a.enableTunKillSwitchIfConfigured(latest.Settings)
+			if !isFullLeakLockActive(latest.Settings) {
+				_ = disableWFPKillSwitch(a.logger)
+			}
+			msg := fmt.Sprintf("%s：代理入口处于开启状态，但 sing-box 内核已停止。请点击「立即重启内核」或切换节点恢复。", reason)
+			if isFullLeakLockActive(latest.Settings) {
+				msg = fmt.Sprintf("%s：代理入口处于开启状态，但 sing-box 内核已停止。为防止真实网络暴露，已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", reason)
+			}
 			a.setNetworkHealth(
 				"core_down",
-				"代理内核未运行（防漏保护生效中）",
-				fmt.Sprintf("%s：代理入口处于开启状态，但 sing-box 内核已停止。为防止真实网络暴露，已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", reason),
+				"代理内核未运行"+leakLockTitleSuffix(latest.Settings),
+				msg,
 				true,
 			)
 		}
@@ -3805,10 +3888,14 @@ func (a *App) ensureProxyHealth(reason string) {
 			normalizeSettings(&latest.Settings)
 			if !a.isQuitting() && shouldRunProxy(latest.Settings) && effectiveTun(latest.Settings) && a.manager.Running() {
 				a.enableTunKillSwitchIfConfigured(latest.Settings)
+				msg := fmt.Sprintf("检测到 TUN 未保持接管状态（%s）。请点击「立即重启内核」恢复。", tunReadyMessage(lastCode))
+				if isFullLeakLockActive(latest.Settings) {
+					msg = fmt.Sprintf("检测到 TUN 未保持接管状态（%s）。已保持防漏保护，请点击「立即重启内核」恢复。", tunReadyMessage(lastCode))
+				}
 				a.setNetworkHealth(
 					"core_down",
-					"TUN 虚拟网卡接管中断（防漏保护生效中）",
-					fmt.Sprintf("检测到 TUN 未保持接管状态（%s）。已保持防漏保护，请点击「立即重启内核」恢复。", tunReadyMessage(lastCode)),
+					"TUN 虚拟网卡接管中断"+leakLockTitleSuffix(latest.Settings),
+					msg,
 					true,
 				)
 			}
@@ -3850,11 +3937,50 @@ func (a *App) ensureProxyHealth(reason string) {
 		}
 	}
 
+	if !state.Settings.SystemProxy && !effectiveTun(state.Settings) && state.Settings.ProxyMap && !state.Settings.ProxyMapDetour {
+		if healthErr := a.manager.HealthCheck(state.Settings); healthErr == nil {
+			if !a.isQuitting() && a.proxyOpMu.TryLock() {
+				latest := a.store.Snapshot()
+				normalizeSettings(&latest.Settings)
+				if shouldRunProxy(latest.Settings) && a.manager.Running() {
+					a.syncAlwaysOnWFPKillSwitch(latest.Settings)
+				}
+				a.proxyOpMu.Unlock()
+			}
+			a.markTunConnectivityHealthy(state.Settings)
+			a.clearNetworkHealth()
+			a.ensureDirectDNSHealth()
+			return
+		} else {
+			a.healthMu.Lock()
+			a.tunConnectivityConsecutiveFails++
+			fails := a.tunConnectivityConsecutiveFails
+			a.healthMu.Unlock()
+			if fails >= proxyHealthFailThreshold {
+				a.setNetworkHealth(
+					"core_down",
+					"端口映射控制接口异常",
+					fmt.Sprintf("端口映射运行自检连续 %d 次异常（%v），请点击「立即重启内核」恢复。", fails, healthErr),
+					true,
+				)
+			}
+			return
+		}
+	}
+
 	delayMS, probeErr := a.manager.testNodeDelayViaClashAPIContext(ctx, "proxy", "", 3500*time.Millisecond)
 	if ctx.Err() != nil {
 		return
 	}
 	if probeErr == nil {
+		if !a.isQuitting() && a.proxyOpMu.TryLock() {
+			latest := a.store.Snapshot()
+			normalizeSettings(&latest.Settings)
+			if shouldRunProxy(latest.Settings) && a.manager.Running() {
+				a.syncAlwaysOnWFPKillSwitch(latest.Settings)
+			}
+			a.proxyOpMu.Unlock()
+		}
 		a.markTunConnectivityHealthy(state.Settings)
 		if delayMS > proxyDegradedDelayThresholdMS {
 			a.setNetworkHealth(
@@ -3882,10 +4008,14 @@ func (a *App) ensureProxyHealth(reason string) {
 	}
 
 	if !checkLocalPhysicalConnectivity() {
+		offlineMsg := "检测到电脑本地 Wi-Fi / 有线宽带无法连通外网，非代理软件故障。请检查本机网络连接。"
+		if isFullLeakLockActive(state.Settings) {
+			offlineMsg = "检测到电脑本地 Wi-Fi / 有线宽带无法连通外网，非代理软件故障。防漏保护仍生效，请检查本机网络连接。"
+		}
 		a.setNetworkHealth(
 			"local_offline",
 			"本机物理网络已断开",
-			"检测到电脑本地 Wi-Fi / 有线宽带无法连通外网 DNS（223.5.5.5 / 119.29.29.29 无响应），非代理软件故障。防漏保护仍生效，请检查本机网络连接。",
+			offlineMsg,
 			true,
 		)
 		return
@@ -3908,13 +4038,17 @@ func (a *App) ensureProxyHealth(reason string) {
 			a.refreshEnvironmentOnSwitch(true)
 			return
 		}
-		a.logger.Error("【自动切换】当前无可用备选节点，保持防漏锁定：%v", failoverErr)
+		a.logger.Error("【自动切换】当前无可用备选节点：%v", failoverErr)
 	}
 
+	nodeDownMsg := fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr)
+	if isFullLeakLockActive(state.Settings) {
+		nodeDownMsg = fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。为避免真实环境暴露，已保持断网防漏锁定，请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr)
+	}
 	a.setNetworkHealth(
 		"node_down",
-		"当前节点无法连接（防漏保护生效中）",
-		fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。为避免真实环境暴露，已保持断网防漏锁定，请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr),
+		"当前节点无法连接"+leakLockTitleSuffix(state.Settings),
+		nodeDownMsg,
 		true,
 	)
 }
@@ -3923,8 +4057,19 @@ func checkLocalPhysicalConnectivity() bool {
 	if _, ok := probeDirectUDPDNS("223.5.5.5"); ok {
 		return true
 	}
-	_, ok := probeDirectUDPDNS("119.29.29.29")
-	return ok
+	if _, ok := probeDirectUDPDNS("119.29.29.29"); ok {
+		return true
+	}
+	for _, target := range []string{"223.5.5.5:443", "1.1.1.1:443"} {
+		host, _, _ := net.SplitHostPort(target)
+		dialer := newDirectPhysicalDialerForTarget(net.ParseIP(host), 1200*time.Millisecond)
+		conn, err := dialer.Dial("tcp", target)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
 }
 
 func canonicalRegionCode(raw string) string {
@@ -4071,10 +4216,10 @@ func (a *App) autoFailoverWithPreempt(ctx context.Context, state PersistState, t
 	if a == nil || a.manager == nil || a.store == nil {
 		return "", errors.New("服务未初始化")
 	}
-	if state.Settings.ProxyMap {
+	if state.Settings.ProxyMap && state.Settings.ProxyMapDetour {
 		for _, n := range proxyMapNodesForSettings(state.Nodes, state.Settings) {
 			if n.ID == state.SelectedID {
-				return "", fmt.Errorf("当前节点正作为端口映射 (ProxyMap) 独占出口，禁止自动切换打断")
+				return "", fmt.Errorf("当前节点正作为端口映射 (ProxyMap) 链式出口，禁止自动切换打断")
 			}
 		}
 	}
@@ -4549,17 +4694,38 @@ func (a *App) handleUnexpectedCoreExit(exitErr error) {
 		return
 	}
 	a.enableTunKillSwitchIfConfigured(state.Settings)
+	if !isFullLeakLockActive(state.Settings) {
+		_ = disableWFPKillSwitch(a.logger)
+	}
 	a.clearExitInfo()
 	detail := "进程意外中止"
 	if exitErr != nil {
 		detail = exitErr.Error()
 	}
+	msg := fmt.Sprintf("检测到 sing-box 意外退出（%s）。请点击「立即重启内核」或切换节点恢复。", detail)
+	if isFullLeakLockActive(state.Settings) {
+		msg = fmt.Sprintf("检测到 sing-box 意外退出（%s）。为防止真实网络暴露，已保持断网防漏锁定，请点击「立即重启内核」或切换节点恢复。", detail)
+	} else if state.Settings.SystemProxy {
+		msg = fmt.Sprintf("检测到 sing-box 意外退出（%s）。系统代理入口仍指向本地端口，请点击「立即重启内核」或切换节点恢复。", detail)
+	}
 	a.setNetworkHealth(
 		"core_down",
-		"代理内核意外退出（防漏保护生效中）",
-		fmt.Sprintf("检测到 sing-box 意外退出（%s）。为防止真实网络暴露，已保持系统代理 / 防火墙锁定，请点击「立即重启内核」或切换节点恢复。", detail),
+		"代理内核意外退出"+leakLockTitleSuffix(state.Settings),
+		msg,
 		true,
 	)
+}
+
+func isFullLeakLockActive(settings Settings) bool {
+	normalizeSettings(&settings)
+	return runtime.GOOS == "windows" && settings.Tun && settings.CircuitBreaker && checkAdminPrivileges()
+}
+
+func leakLockTitleSuffix(settings Settings) string {
+	if isFullLeakLockActive(settings) {
+		return "（防漏保护生效中）"
+	}
+	return ""
 }
 
 func (a *App) syncAlwaysOnWFPKillSwitch(settings Settings) bool {
@@ -4599,13 +4765,11 @@ func (a *App) enableTunKillSwitchIfConfigured(settings Settings) {
 		return
 	}
 	normalizeSettings(&settings)
-	if !effectiveTun(settings) || !settings.CircuitBreaker || strings.TrimSpace(a.root) == "" || !checkAdminPrivileges() {
+	if !settings.Tun || !settings.CircuitBreaker || strings.TrimSpace(a.root) == "" || !checkAdminPrivileges() {
 		return
 	}
-	if settings.Tun {
-		if a.syncAlwaysOnWFPKillSwitch(settings) {
-			return
-		}
+	if a.syncAlwaysOnWFPKillSwitch(settings) {
+		return
 	}
 	corePath := ""
 	if a.manager != nil {
@@ -4802,11 +4966,23 @@ func (a *App) restartForDirectDNS() error {
 	a.persistTraffic()
 	if err := a.manager.Restart(state, effectiveTun(state.Settings)); err != nil {
 		a.logger.Error("直连 DNS 重启失败：%v", err)
+		a.enableTunKillSwitchIfConfigured(state.Settings)
+		if !isFullLeakLockActive(state.Settings) {
+			_ = disableWFPKillSwitch(a.logger)
+		}
 		a.recordTunStartFailureNoFallback(state.Settings, err)
+		msg := fmt.Sprintf("切换直连 DNS 后重启内核失败：%v。请点击「立即重启内核」或切换节点恢复。", err)
+		if isFullLeakLockActive(state.Settings) {
+			msg = fmt.Sprintf("切换直连 DNS 后重启内核失败：%v。已保持断网防漏锁定，请点击「立即重启内核」或切换节点恢复。", err)
+		}
+		a.setNetworkHealth("core_down", "直连 DNS 切换重启失败"+leakLockTitleSuffix(state.Settings), msg, true)
 		a.emitState()
 		return err
 	}
+	a.syncAlwaysOnWFPKillSwitch(state.Settings)
+	_ = disableKillSwitch(a.root, a.logger)
 	a.markTunConnectivityHealthy(state.Settings)
+	a.clearNetworkHealth()
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
 	a.emitState()
 	return nil

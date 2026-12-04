@@ -84,6 +84,9 @@ func normalizeExternalProxyHost(value string) (string, error) {
 		return "", errors.New("请输入正确的域名或 IP")
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		if isFakeIPv4(ip) || isTunSubnetIP(ip) {
+			return "", errors.New("外部代理入口不能使用 TUN / FakeIP 保留地址")
+		}
 		return ip.String(), nil
 	}
 	if len(host) > 253 || strings.Contains(host, "..") {
@@ -107,7 +110,7 @@ func normalizeExternalProxyIPs(values []string) []string {
 	seen := make(map[string]bool, len(values))
 	for _, value := range values {
 		ip := net.ParseIP(strings.TrimSpace(value))
-		if ip == nil {
+		if ip == nil || isFakeIPv4(ip) || isTunSubnetIP(ip) {
 			continue
 		}
 		value = ip.String()
@@ -127,13 +130,14 @@ func resolveExternalProxyEndpoints(endpoints []ExternalProxyEndpoint) []External
 		if !endpoint.Enabled || net.ParseIP(endpoint.Host) != nil {
 			continue
 		}
-		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, endpoint.Host)
-		if err != nil {
-			continue
+		resolved := make([]string, 0, 4)
+		if directIP, err := resolveDirectPhysicalIP(ctx, endpoint.Host); err == nil && directIP != "" {
+			resolved = append(resolved, directIP)
 		}
-		resolved := make([]string, 0, len(addresses))
-		for _, address := range addresses {
-			resolved = append(resolved, address.IP.String())
+		if addresses, err := net.DefaultResolver.LookupIPAddr(ctx, endpoint.Host); err == nil {
+			for _, address := range addresses {
+				resolved = append(resolved, address.IP.String())
+			}
 		}
 		if resolved = normalizeExternalProxyIPs(resolved); len(resolved) > 0 {
 			endpoint.ResolvedIPs = resolved
@@ -360,6 +364,19 @@ func (a *App) SaveExternalProxyEndpoints(endpoints []ExternalProxyEndpoint) (res
 	return endpoints, nil
 }
 
+func isExternalProxyEndpointActiveInSettings(settings Settings, candidate ExternalProxyEndpoint) bool {
+	host, err := normalizeExternalProxyHost(candidate.Host)
+	if err != nil {
+		return false
+	}
+	for _, saved := range normalizeExternalProxyEndpoints(settings.ExternalProxyEndpoints) {
+		if saved.Enabled && strings.EqualFold(saved.Host, host) && saved.Port == candidate.Port {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) TestExternalProxyEndpoint(endpoint ExternalProxyEndpoint) (result ExternalProxyTestResult, err error) {
 	defer a.recoverError("检测外部代理入口", &err)
 	if err := validateExternalProxyEndpoints([]ExternalProxyEndpoint{endpoint}); err != nil {
@@ -369,8 +386,10 @@ func (a *App) TestExternalProxyEndpoint(endpoint ExternalProxyEndpoint) (result 
 	request := externalProxyProbeRequest{Endpoint: endpoint, Path: "本机直连"}
 	if a.manager != nil && a.manager.Running() && a.store != nil {
 		state := a.store.Snapshot()
-		request.ProxyAddress = net.JoinHostPort("127.0.0.1", strconv.Itoa(state.Settings.MixedPort))
-		request.Path = "SanTian 路由"
+		if isExternalProxyEndpointActiveInSettings(state.Settings, endpoint) {
+			request.ProxyAddress = net.JoinHostPort("127.0.0.1", strconv.Itoa(state.Settings.MixedPort))
+			request.Path = "SanTian 路由直连"
+		}
 	}
 	result, err = runExternalProxyProbeSubprocess(request)
 	if err != nil {
@@ -470,10 +489,18 @@ func executeExternalProxyProbe(request externalProxyProbeRequest) (ExternalProxy
 	if strings.TrimSpace(request.ProxyAddress) != "" {
 		conn, err = dialSOCKS5Target(request.ProxyAddress, endpoint, externalProxyProbeTimeout)
 	} else {
-		var dialer net.Dialer
 		ctx, cancel := context.WithTimeout(context.Background(), externalProxyProbeTimeout)
 		defer cancel()
-		conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(endpoint.Host, strconv.Itoa(endpoint.Port)))
+		dialHost := endpoint.Host
+		targetIP := net.ParseIP(dialHost)
+		if targetIP == nil {
+			if resolvedIP, rErr := resolveDirectPhysicalIP(ctx, dialHost); rErr == nil && resolvedIP != "" {
+				dialHost = resolvedIP
+				targetIP = net.ParseIP(resolvedIP)
+			}
+		}
+		dialer := newDirectPhysicalDialerForTarget(targetIP, externalProxyProbeTimeout)
+		conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(dialHost, strconv.Itoa(endpoint.Port)))
 	}
 	if err != nil {
 		return ExternalProxyTestResult{}, fmt.Errorf("%s无法连接远程 SOCKS5：%w", path, err)

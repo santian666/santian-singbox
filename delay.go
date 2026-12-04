@@ -435,11 +435,15 @@ func (m *SingBoxManager) TestNodeMetricWithProgressAndOptions(node Node, metric 
 	if options.UseSystemProxy {
 		upstreamPort = m.getSOCKS5TestProxyPort()
 	}
+	directDNSServer := ""
+	if resolveDirectDNSPlanFunc != nil {
+		directDNSServer = resolveDirectDNSPlanFunc(m.logger).Direct.Server
+	}
 	dataDir := filepath.Join(m.rootDir, "data")
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return SpeedResult{}, err
 	}
-	config := buildDelayConfigWithUpstream(node, port, upstreamPort)
+	config := buildDelayConfigWithUpstreamAndDNS(node, port, upstreamPort, directDNSServer)
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return SpeedResult{}, err
@@ -1118,6 +1122,9 @@ func requestDelay(ctx context.Context, client *http.Client, target string) (int,
 	}
 	delay := int(time.Since(start).Milliseconds())
 	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusProxyAuthRequired || resp.StatusCode >= 500 {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	if delay < 1 {
 		delay = 1
 	}
@@ -1836,10 +1843,17 @@ func isClashAPINotFoundError(err error) bool {
 }
 
 func buildDelayConfigWithUpstream(node Node, port int, upstreamPort int) map[string]interface{} {
-	proxy := sanitizeOutboundForSingBox(node.Outbound)
+	return buildDelayConfigWithUpstreamAndDNS(node, port, upstreamPort, "")
+}
+
+func buildDelayConfigWithUpstreamAndDNS(node Node, port int, upstreamPort int, directDNSServer string) map[string]interface{} {
+	directDNSServer = strings.TrimSpace(directDNSServer)
+	if directDNSServer == "" {
+		directDNSServer = defaultAutoDNSPlan().Direct.Server
+	}
+	proxy := applyOutboundStealthDefaults(sanitizeOutboundForSingBox(node.Outbound))
 	proxy["tag"] = "selected"
 	outbounds := []map[string]interface{}{
-		proxy,
 		{"type": "direct", "tag": "direct"},
 	}
 	if upstreamPort > 0 && outboundSupportsDetour(proxy) {
@@ -1851,16 +1865,22 @@ func buildDelayConfigWithUpstream(node Node, port int, upstreamPort int) map[str
 		})
 		proxy["detour"] = "upstream"
 	}
-	return map[string]interface{}{
+	var endpoints []map[string]interface{}
+	if endpoint := wireGuardEndpointFromOutbound(proxy); endpoint != nil {
+		endpoints = append(endpoints, endpoint)
+	} else {
+		outbounds = append([]map[string]interface{}{proxy}, outbounds...)
+	}
+	config := map[string]interface{}{
 		"log": map[string]interface{}{
 			"level":     "error",
 			"timestamp": true,
 		},
 		"dns": map[string]interface{}{
 			"servers": []map[string]interface{}{
-				{"tag": "local", "type": "local"},
+				{"tag": "direct-dns", "type": "udp", "server": directDNSServer},
 			},
-			"final": "local",
+			"final": "direct-dns",
 		},
 		"inbounds": []map[string]interface{}{
 			{
@@ -1874,14 +1894,19 @@ func buildDelayConfigWithUpstream(node Node, port int, upstreamPort int) map[str
 		"route": map[string]interface{}{
 			"auto_detect_interface": true,
 			"default_domain_resolver": map[string]interface{}{
-				"server":   "local",
+				"server":   "direct-dns",
 				"strategy": "prefer_ipv4",
 			},
 			"rules": []map[string]interface{}{
 				{"inbound": []string{"mixed-in"}, "action": "route", "outbound": "selected"},
 			},
+			"final": "direct",
 		},
 	}
+	if len(endpoints) > 0 {
+		config["endpoints"] = endpoints
+	}
+	return config
 }
 
 func pickFreePort() (int, error) {

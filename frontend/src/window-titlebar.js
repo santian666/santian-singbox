@@ -77,7 +77,11 @@ document.addEventListener(
     } else if (action === "toggleMaximise") {
       callRuntime("WindowToggleMaximise");
     } else if (action === "hide") {
-      callRuntime("WindowHide");
+      if (typeof window.go?.main?.App?.HideWindow === "function") {
+        window.go.main.App.HideWindow();
+      } else {
+        callRuntime("WindowHide");
+      }
     }
   },
   true

@@ -68,7 +68,7 @@ var localMetadataIPCIDRs = []string{"169.254.169.254/32"}
 var tunConnectivityProbeURLs = []string{
 	"https://cp.cloudflare.com/generate_204",
 	"https://www.google.com/generate_204",
-	"http://www.msftconnecttest.com/connecttest.txt",
+	"https://connectivitycheck.gstatic.com/generate_204",
 }
 
 var tunRouteExcludeIPCIDRs = []string{
@@ -1943,7 +1943,10 @@ func checkCoreConfigExecutable(executable, rootDir, configPath string) error {
 	return nil
 }
 
-var outboundErrRegex = regexp.MustCompile(`initialize outbound\[(\d+)\]`)
+var (
+	outboundErrRegex = regexp.MustCompile(`(?:initialize\s+)?outbounds?\[(\d+)\]`)
+	endpointErrRegex = regexp.MustCompile(`(?:initialize\s+)?endpoints?\[(\d+)\]`)
+)
 
 func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected Node) (bool, error) {
 	if initialErr == nil {
@@ -1954,9 +1957,14 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 	selectedTag := nodeOutboundTag(selected)
 
 	for attempt := 0; attempt < 10; attempt++ {
+		sectionKey := "outbounds"
 		match := outboundErrRegex.FindStringSubmatch(currentErr.Error())
 		if len(match) != 2 {
-			break
+			match = endpointErrRegex.FindStringSubmatch(currentErr.Error())
+			if len(match) != 2 {
+				break
+			}
+			sectionKey = "endpoints"
 		}
 		failedIdx, err := strconv.Atoi(match[1])
 		if err != nil {
@@ -1971,32 +1979,38 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			break
 		}
-		outbounds, ok := cfg["outbounds"].([]interface{})
-		if !ok || failedIdx < 0 || failedIdx >= len(outbounds) {
+		items, ok := cfg[sectionKey].([]interface{})
+		if !ok || failedIdx < 0 || failedIdx >= len(items) {
 			break
 		}
-		badOutbound, ok := outbounds[failedIdx].(map[string]interface{})
+		badItem, ok := items[failedIdx].(map[string]interface{})
 		if !ok {
 			break
 		}
-		badTag := stringFromAny(badOutbound["tag"])
-		if badTag == selectedTag || badTag == "proxy" || badTag == "direct" || badTag == "block" {
+		badTag := stringFromAny(badItem["tag"])
+		if badTag == "" || badTag == selectedTag || badTag == "proxy" || badTag == "direct" || badTag == "block" {
 			break
 		}
 
-		newOutbounds := append(outbounds[:failedIdx], outbounds[failedIdx+1:]...)
-		cfg["outbounds"] = newOutbounds
+		newItems := append(items[:failedIdx], items[failedIdx+1:]...)
+		if sectionKey == "endpoints" && len(newItems) == 0 {
+			delete(cfg, "endpoints")
+		} else {
+			cfg[sectionKey] = newItems
+		}
 
-		for _, ob := range newOutbounds {
-			if obMap, ok := ob.(map[string]interface{}); ok && obMap["type"] == "selector" {
-				if tags, ok := obMap["outbounds"].([]interface{}); ok {
-					var newTags []interface{}
-					for _, t := range tags {
-						if stringFromAny(t) != badTag {
-							newTags = append(newTags, t)
+		if outbounds, ok := cfg["outbounds"].([]interface{}); ok {
+			for _, ob := range outbounds {
+				if obMap, ok := ob.(map[string]interface{}); ok && obMap["type"] == "selector" {
+					if tags, ok := obMap["outbounds"].([]interface{}); ok {
+						var newTags []interface{}
+						for _, t := range tags {
+							if stringFromAny(t) != badTag {
+								newTags = append(newTags, t)
+							}
 						}
+						obMap["outbounds"] = newTags
 					}
-					obMap["outbounds"] = newTags
 				}
 			}
 		}
@@ -2374,7 +2388,7 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 		}
 	}
 
-	storeFakeIP := effectiveTun(settings) || settings.FakeDNS
+	storeFakeIP := settings.Tun || settings.FakeDNS
 	cacheFileConfig := map[string]interface{}{
 		"enabled":      true,
 		"store_fakeip": storeFakeIP,
@@ -2586,11 +2600,13 @@ func hasAppProxyRouteRule(config map[string]interface{}, settings Settings) bool
 	}
 	actualRules := configRules(route["rules"])
 	for _, expected := range expectedRules {
+		expectedInbounds := configStringValues(expected["inbound"])
 		expectedPaths := configStringValues(expected["process_path"])
 		expectedPatterns := configStringValues(expected["process_path_regex"])
 		matched := false
 		for _, rule := range actualRules {
 			if rule["action"] == "route" && rule["outbound"] == "proxy" &&
+				stringSlicesEqual(configStringValues(rule["inbound"]), expectedInbounds) &&
 				stringSlicesEqual(configStringValues(rule["process_path"]), expectedPaths) &&
 				stringSlicesEqual(configStringValues(rule["process_path_regex"]), expectedPatterns) {
 				matched = true
@@ -2640,6 +2656,7 @@ func isTunStabilityBlockRule(rule map[string]interface{}) bool {
 		rule["ip_version"] != nil ||
 		rule["domain"] != nil ||
 		rule["process_name"] != nil ||
+		rule["process_path"] != nil ||
 		rule["process_path_regex"] != nil
 }
 
@@ -2657,6 +2674,9 @@ func isTunStabilityDirectRule(rule map[string]interface{}) bool {
 	inbounds := configStringValues(rule["inbound"])
 	if !stringSliceContains(inbounds, "tun-in") {
 		return false
+	}
+	if configStringSetEqual(rule["network"], []string{"udp"}) && configPortExact(rule["port"], []int{123}) {
+		return true
 	}
 	return rule["process_path_regex"] != nil || rule["process_name"] != nil
 }
@@ -3603,7 +3623,7 @@ var aiAntiDetectProxyDomainSuffixes = []string{
 
 func activeProxyInboundTags(settings Settings, proxyMapCount int) []string {
 	tags := []string{"mixed-in"}
-	if effectiveTun(settings) {
+	if settings.Tun {
 		tags = append(tags, "tun-in")
 	}
 	if settings.ProxyMap && proxyMapCount > 0 {
@@ -3671,7 +3691,7 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 	rules = append(rules, buildLocalMetadataBlockRouteRule())
 	rules = append(rules, buildExternalProxyDirectRules(settings)...)
 	proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
-	if effectiveTun(settings) {
+	if settings.Tun {
 		rules = append(rules, buildTunStabilityRouteRules()...)
 		if !nodeSupportsIPv6(selected) {
 			rules = append(rules, map[string]interface{}{
@@ -3688,8 +3708,19 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 				"action":       "reject",
 			})
 		}
+	} else if appProxyOnlyTun(settings) {
+		rules = append(rules, buildAppProxyOnlyTunStabilityRules(settings, selected)...)
 	}
 	rules = append(rules, buildUniversalAntiLeakRouteRules(settings, activeProxyInboundTags(settings, len(proxyMapNodes)))...)
+	if settings.ProxyMap {
+		for index := range proxyMapNodes {
+			rules = append(rules, map[string]interface{}{
+				"inbound":  []string{proxyMapInboundTag(index)},
+				"action":   "route",
+				"outbound": proxyMapOutboundTag(index),
+			})
+		}
+	}
 	if settings.AppProxy {
 		if appRules := appProxyRouteRules(settings); len(appRules) > 0 {
 			rules = append(rules, appRules...)
@@ -3699,15 +3730,6 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 				"inbound":  []string{"tun-in"},
 				"action":   "route",
 				"outbound": "direct",
-			})
-		}
-	}
-	if settings.ProxyMap {
-		for index := range proxyMapNodes {
-			rules = append(rules, map[string]interface{}{
-				"inbound":  []string{proxyMapInboundTag(index)},
-				"action":   "route",
-				"outbound": proxyMapOutboundTag(index),
 			})
 		}
 	}
@@ -3750,7 +3772,8 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 	rules = append(rules,
 		map[string]interface{}{"ip_is_private": true, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_suffix": []string{
-			"cn", "localhost", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
+			"cn", "localhost", "local", "lan", "internal", "home.arpa",
+			"jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
 			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_keyword": []string{
@@ -3758,7 +3781,7 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 	)
-	if settings.FakeDNS || effectiveTun(settings) {
+	if settings.FakeDNS || settings.Tun {
 		rules = sanitizeRulesForFakeDNS(rules)
 	}
 	return rules
@@ -3842,7 +3865,7 @@ func sanitizeRulesForFakeDNS(rules []map[string]interface{}) []map[string]interf
 }
 
 func validateGeneratedConfig(config map[string]interface{}, settings Settings) error {
-	fakeDNSEnabled := settings.FakeDNS || effectiveTun(settings) || isConfigFakeDNSEnabled(config)
+	fakeDNSEnabled := settings.FakeDNS || settings.Tun || isConfigFakeDNSEnabled(config)
 	if !fakeDNSEnabled {
 		return nil
 	}
@@ -3918,6 +3941,13 @@ func buildTunStabilityRouteRules() []map[string]interface{} {
 			"outbound":     "direct",
 		},
 		{
+			"inbound":  []string{"tun-in"},
+			"network":  "udp",
+			"port":     []int{123},
+			"action":   "route",
+			"outbound": "direct",
+		},
+		{
 			"inbound": []string{"tun-in"},
 			"network": "udp",
 			"port":    []int{135, 137, 138, 139, 443, 1900, 3478, 3479, 3480, 3481, 5349, 5353, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309},
@@ -3939,6 +3969,69 @@ func buildTunStabilityRouteRules() []map[string]interface{} {
 			"action":         "reject",
 		},
 	}
+}
+
+func buildAppProxyOnlyTunStabilityRules(settings Settings, selected Node) []map[string]interface{} {
+	rules := []map[string]interface{}{
+		{
+			"inbound":            []string{"tun-in"},
+			"process_path_regex": tunBypassProcessPathRegex(),
+			"action":             "route",
+			"outbound":           "direct",
+		},
+		{
+			"inbound":      []string{"tun-in"},
+			"process_name": tunBypassProcessNames(),
+			"action":       "route",
+			"outbound":     "direct",
+		},
+		{
+			"inbound":  []string{"tun-in"},
+			"network":  "udp",
+			"port":     []int{123},
+			"action":   "route",
+			"outbound": "direct",
+		},
+		{
+			"inbound": []string{"tun-in"},
+			"ip_cidr": append([]string(nil), tunBlockIPCIDRs...),
+			"action":  "reject",
+		},
+		{
+			"inbound":        []string{"tun-in"},
+			"source_ip_cidr": append([]string(nil), tunBlockIPCIDRs...),
+			"action":         "reject",
+		},
+	}
+	for _, appRule := range appProxyRouteRules(settings) {
+		withMatcher := func(extra map[string]interface{}) map[string]interface{} {
+			item := map[string]interface{}{
+				"inbound": []string{"tun-in"},
+				"action":  "reject",
+			}
+			if paths, ok := appRule["process_path"].([]string); ok && len(paths) > 0 {
+				item["process_path"] = append([]string(nil), paths...)
+			}
+			if rx, ok := appRule["process_path_regex"].([]string); ok && len(rx) > 0 {
+				item["process_path_regex"] = append([]string(nil), rx...)
+			}
+			for k, v := range extra {
+				item[k] = v
+			}
+			return item
+		}
+		rules = append(rules,
+			withMatcher(map[string]interface{}{"protocol": "stun"}),
+			withMatcher(map[string]interface{}{"network": "udp", "port": []int{443, 3478, 3479, 3480, 3481, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309}}),
+			withMatcher(map[string]interface{}{"port": []int{853}}),
+			withMatcher(map[string]interface{}{"domain": append([]string(nil), domesticDoHBypassDomains...)}),
+			withMatcher(map[string]interface{}{"ip_cidr": append([]string(nil), domesticDoHBypassIPCIDRs...), "port": []int{443, 853}}),
+		)
+		if !nodeSupportsIPv6(selected) {
+			rules = append(rules, withMatcher(map[string]interface{}{"ip_version": 6}))
+		}
+	}
+	return rules
 }
 
 func tunBypassProcessPathRegex() []string {
@@ -4037,6 +4130,7 @@ func appProxyRouteRules(settings Settings) []map[string]interface{} {
 	result := make([]map[string]interface{}, 0, 2)
 	if len(paths) > 0 {
 		result = append(result, map[string]interface{}{
+			"inbound":      []string{"tun-in"},
 			"action":       "route",
 			"outbound":     "proxy",
 			"process_path": paths,
@@ -4044,6 +4138,7 @@ func appProxyRouteRules(settings Settings) []map[string]interface{} {
 	}
 	if len(folderRegex) > 0 {
 		result = append(result, map[string]interface{}{
+			"inbound":            []string{"tun-in"},
 			"action":             "route",
 			"outbound":           "proxy",
 			"process_path_regex": folderRegex,
@@ -4251,9 +4346,11 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		}
 	}
 	strategy := "prefer_ipv4"
-	if effectiveTun(settings) {
+	if settings.Tun {
 		strategy = "ipv4_only"
 		settings.FakeDNS = true
+	} else if settings.FakeDNS {
+		strategy = "ipv4_only"
 	}
 	servers := []map[string]interface{}{
 		{"tag": "local", "type": "local"},
@@ -4289,9 +4386,15 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		}
 	}
 
-	if effectiveTun(settings) && !nodeSupportsIPv6(selected) {
+	if settings.Tun && !nodeSupportsIPv6(selected) {
 		dnsRules = append(dnsRules, map[string]interface{}{
 			"inbound":    []string{"tun-in"},
+			"query_type": []string{"AAAA"},
+			"action":     "predefined",
+			"rcode":      "NOERROR",
+		})
+	} else if settings.FakeDNS {
+		dnsRules = append(dnsRules, map[string]interface{}{
 			"query_type": []string{"AAAA"},
 			"action":     "predefined",
 			"rcode":      "NOERROR",
@@ -4311,9 +4414,29 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
-	if nodeDomains := extractNodeServerDomains(nodes); len(nodeDomains) > 0 {
+	bootstrapDomains := extractNodeServerDomains(nodes)
+	bootstrapSeen := make(map[string]bool, len(bootstrapDomains)+4)
+	for _, d := range bootstrapDomains {
+		bootstrapSeen[d] = true
+	}
+	for _, endpoint := range normalizeExternalProxyEndpoints(settings.ExternalProxyEndpoints) {
+		if !endpoint.Enabled || net.ParseIP(endpoint.Host) != nil {
+			continue
+		}
+		if !bootstrapSeen[endpoint.Host] {
+			bootstrapSeen[endpoint.Host] = true
+			bootstrapDomains = append(bootstrapDomains, endpoint.Host)
+		}
+	}
+	for _, ntpDomain := range []string{"time.windows.com", "time.apple.com", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"} {
+		if !bootstrapSeen[ntpDomain] {
+			bootstrapSeen[ntpDomain] = true
+			bootstrapDomains = append(bootstrapDomains, ntpDomain)
+		}
+	}
+	if len(bootstrapDomains) > 0 {
 		dnsRules = append(dnsRules, map[string]interface{}{
-			"domain": nodeDomains,
+			"domain": bootstrapDomains,
 			"action": "route",
 			"server": "direct-dns",
 		})
@@ -4336,12 +4459,12 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			"action":        "route",
 			"server":        "fakeip",
 		}
-		if effectiveTun(settings) {
+		if settings.Tun {
 			fakeAIRule["inbound"] = []string{"tun-in"}
 		}
 		dnsRules = append(dnsRules, fakeAIRule)
 	}
-	if dnsFinal == "remote" {
+	if dnsFinal == "remote" && (!settings.FakeDNS || settings.Tun) {
 		dnsRules = append(dnsRules, map[string]interface{}{
 			"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
 			"clash_mode":    "rule",
@@ -4359,16 +4482,18 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 					"action":     "route",
 					"server":     "fakeip",
 				}
-				if effectiveTun(settings) {
+				if settings.Tun {
 					fakeProxyRule["inbound"] = []string{"tun-in"}
 				}
 				dnsRules = append(dnsRules, fakeProxyRule)
-				dnsRules = append(dnsRules, map[string]interface{}{
-					"rule_set":   "loyalsoldier-proxy",
-					"clash_mode": "rule",
-					"action":     "route",
-					"server":     "remote",
-				})
+				if dnsFinal == "remote" && settings.Tun {
+					dnsRules = append(dnsRules, map[string]interface{}{
+						"rule_set":   "loyalsoldier-proxy",
+						"clash_mode": "rule",
+						"action":     "route",
+						"server":     "remote",
+					})
+				}
 			} else {
 				dnsRules = append(dnsRules, map[string]interface{}{"rule_set": "loyalsoldier-proxy", "clash_mode": "rule", "action": "route", "server": "remote"})
 			}
@@ -4381,7 +4506,8 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 
 	dnsRules = append(dnsRules,
 		map[string]interface{}{"domain_suffix": []string{
-			"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
+			"cn", "localhost", "local", "lan", "internal", "home.arpa",
+			"jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
 			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
 		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
 		map[string]interface{}{"domain_keyword": []string{
@@ -4392,7 +4518,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 
 	if settings.FakeDNS {
 		fakeIPRule := map[string]interface{}{"query_type": []string{"A", "AAAA"}, "action": "route", "server": "fakeip"}
-		if effectiveTun(settings) {
+		if settings.Tun {
 			fakeIPRule["inbound"] = []string{"tun-in"}
 		}
 		dnsRules = append(dnsRules, fakeIPRule)
@@ -4937,6 +5063,9 @@ func wireGuardEndpointFromOutbound(outbound map[string]interface{}) map[string]i
 	}
 	if reserved := intListFromAny(outbound["reserved"]); len(reserved) == 3 {
 		endpoint["peers"].([]map[string]interface{})[0]["reserved"] = reserved
+	}
+	if detour := strings.TrimSpace(stringFromAny(outbound["detour"])); detour != "" {
+		endpoint["detour"] = detour
 	}
 	return endpoint
 }

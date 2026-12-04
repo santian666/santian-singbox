@@ -700,6 +700,9 @@ func performAtomicInPlaceUpdate(appRoot, extractedAppDir, exePath string) error 
 
 func launchNewAppProcess(exePath, appRoot string) error {
 	args := []string{adminRestartArg}
+	if !isRunAsAdmin() {
+		args = append(args, noAutoElevateArg)
+	}
 	if pid := os.Getpid(); pid > 0 {
 		args = append(args, waitParentPIDArgPrefix+strconv.Itoa(pid))
 	}
@@ -859,19 +862,32 @@ func (a *App) ApplyAppUpdate() (result *AppUpdateInfo, err error) {
 		a.logger.Info("开始执行原子级更新文件替换...")
 	}
 
-	// 1. 停止运行中工具与 sing-box 核心以释放 bin/ 目录下的二进制文件句柄
+	// 1. 停止运行中工具与 sing-box 核心以释放 bin/ 目录下的二进制文件句柄（保留 state.dat 中已开启的代理入口，以便新版本 --admin-restart 自动恢复）
 	a.stopRunningToolsForExit()
-	if a.manager != nil && a.manager.Running() {
-		_ = a.Stop()
+	wasRunning := a.manager != nil && a.manager.Running()
+	if wasRunning {
+		a.persistTraffic()
+		if a.store != nil && a.store.Snapshot().Settings.SystemProxy {
+			_ = DisableSystemProxy()
+		}
+		_ = a.manager.StopWithoutSystemProxyCleanup()
+		_ = a.manager.CleanupStale()
+		a.disableAllKillSwitches()
 		time.Sleep(300 * time.Millisecond)
 	}
 
 	// 2. 进程内原子级替换文件（重命名旧程序，拷贝新程序）
 	if err := performAtomicInPlaceUpdate(a.root, extractedAppDir, exePath); err != nil {
+		if wasRunning {
+			_ = a.Start()
+		}
 		return nil, fmt.Errorf("原子更新失败：%w", err)
 	}
 
-	// 3. 释放单实例互斥锁并通过 --wait-pid 拉起新版本程序，确保普通权限下热更新也能正常重启
+	// 3. 标记交接状态（避免旧进程退出或 watchdog 清空待恢复的代理设置），释放单实例锁并拉起新版本
+	_ = markProxyWatchdogAdminHandoff(a.root, os.Getpid())
+	a.markAdminTunHandoffExit()
+	a.markClosingAllowed()
 	releaseSingleInstanceLock()
 	if err := launchNewAppProcess(exePath, a.root); err != nil {
 		return nil, fmt.Errorf("启动新版本程序失败：%w", err)

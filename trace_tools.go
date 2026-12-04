@@ -79,13 +79,24 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 	case "reset_tcpip":
 		return a.runNetworkToolCommand("TCP/IP 协议栈重置", "netsh int ip reset", "TCP/IP 协议栈已重置，部分系统需要重启后完全生效。"), nil
 	case "cleanup_tun_residual":
+		stoppedRunning := false
+		if a.manager != nil && a.manager.Running() && a.store != nil && effectiveTun(a.store.Snapshot().Settings) {
+			_ = a.Stop()
+			stoppedRunning = true
+		}
 		summary := cleanupTunInterfaceWithSummary(a.logger)
-		a.disableAllKillSwitches()
+		if a.manager == nil || !a.manager.Running() {
+			a.disableAllKillSwitches()
+		}
 		var output string
+		prefix := ""
+		if stoppedRunning {
+			prefix = "✔ 已先安全停止正在运行的 TUN 代理内核\n"
+		}
 		if summary != "" {
-			output = fmt.Sprintf("已成功清理 TUN 残留设备与路由：\n✔ %s\n请重新开启 TUN 验证是否恢复正常。", summary)
+			output = fmt.Sprintf("已成功清理 TUN 残留设备与路由：\n%s✔ %s\n请重新开启 TUN 验证是否恢复正常。", prefix, summary)
 		} else {
-			output = "已执行 TUN 残留清理。\n✔ 检测完毕：未发现残留 TUN 虚拟网卡或异常路由，系统处于干净状态。\n请重新开启 TUN 验证是否恢复。"
+			output = fmt.Sprintf("已执行 TUN 残留清理。\n%s✔ 检测完毕：未发现残留 TUN 虚拟网卡或异常路由，系统处于干净状态。\n请重新开启 TUN 验证是否恢复。", prefix)
 		}
 		return NetworkToolResult{
 			Name:    "清理 TUN 残留",
@@ -169,7 +180,9 @@ func (a *App) flushDnsTool() NetworkToolResult {
 
 func (a *App) clearProxySettings() NetworkToolResult {
 	var steps []string
-	a.disableAllKillSwitches()
+	if a.manager == nil || !a.manager.Running() {
+		a.disableAllKillSwitches()
+	}
 	if err := DisableSystemProxy(); err != nil {
 		steps = append(steps, fmt.Sprintf("⚠ 关闭 Windows 系统代理失败：%v", err))
 	} else {
@@ -188,13 +201,27 @@ func (a *App) clearProxySettings() NetworkToolResult {
 	if a.store != nil && a.lockProxyOperation(2*time.Second) {
 		state := a.store.Snapshot()
 		changed := false
+		stoppedCore := false
 		if state.Settings.SystemProxy {
 			state.Settings.SystemProxy = false
 			_ = a.store.UpdateSettings(state.Settings)
 			changed = true
 		}
+		if !shouldRunProxy(state.Settings) {
+			if a.manager != nil && a.manager.Running() {
+				a.persistTraffic()
+				_ = a.manager.StopWithoutSystemProxyCleanup()
+				a.resetTrafficTracking()
+				stoppedCore = true
+			}
+			a.disableAllKillSwitches()
+			a.clearNetworkHealth()
+			a.clearExitInfo()
+		} else if a.manager != nil && a.manager.Running() {
+			a.syncAlwaysOnWFPKillSwitch(state.Settings)
+		}
 		a.proxyOpMu.Unlock()
-		if changed {
+		if changed || stoppedCore {
 			a.emitState()
 			steps = append(steps, "✔ 客户端界面系统代理开关已同步关闭")
 		}
@@ -236,7 +263,9 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
 func (a *App) repairProxyResidual() NetworkToolResult {
 	var steps []string
-	a.disableAllKillSwitches()
+	if a.manager == nil || !a.manager.Running() {
+		a.disableAllKillSwitches()
+	}
 	if err := DisableSystemProxy(); err != nil {
 		steps = append(steps, fmt.Sprintf("⚠ 清理系统代理失败：%v", err))
 	} else {
@@ -269,6 +298,19 @@ func (a *App) repairProxyResidual() NetworkToolResult {
 			state.Settings.SystemProxy = false
 			_ = a.store.UpdateSettings(state.Settings)
 			changed = true
+		}
+		if !shouldRunProxy(state.Settings) {
+			if a.manager != nil && a.manager.Running() {
+				a.persistTraffic()
+				_ = a.manager.StopWithoutSystemProxyCleanup()
+				a.resetTrafficTracking()
+				changed = true
+			}
+			a.disableAllKillSwitches()
+			a.clearNetworkHealth()
+			a.clearExitInfo()
+		} else if a.manager != nil && a.manager.Running() {
+			a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		}
 		a.proxyOpMu.Unlock()
 		if changed {
@@ -478,7 +520,16 @@ func mathAbs(v float64) float64 {
 }
 
 func queryNtpTime(server string, timeout time.Duration) (time.Time, error) {
-	conn, err := net.DialTimeout("udp", server, timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	dialTarget := server
+	if host, portStr, err := net.SplitHostPort(server); err == nil && net.ParseIP(host) == nil {
+		if ipStr, rErr := resolveDirectPhysicalIP(ctx, host); rErr == nil && ipStr != "" {
+			dialTarget = net.JoinHostPort(ipStr, portStr)
+		}
+	}
+	dialer := newDirectPhysicalUDPDialer(timeout)
+	conn, err := dialer.DialContext(ctx, "udp", dialTarget)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -511,6 +562,15 @@ func queryHttpDate(urlStr string, timeout time.Duration) (time.Time, error) {
 	transport := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			dialAddr := addr
+			if host, portStr, err := net.SplitHostPort(addr); err == nil && net.ParseIP(host) == nil {
+				if ipStr, rErr := resolveDirectPhysicalIP(dialCtx, host); rErr == nil && ipStr != "" {
+					dialAddr = net.JoinHostPort(ipStr, portStr)
+				}
+			}
+			return newDirectPhysicalDialer(timeout).DialContext(dialCtx, network, dialAddr)
+		},
 	}
 	defer transport.CloseIdleConnections()
 	client := http.Client{
@@ -573,17 +633,38 @@ Write-Output "SUCCESS:$count"
 func (a *App) killOccupiedPort() NetworkToolResult {
 	port := 20808
 	mapPort := 52001
+	var extraPorts []int
 	if a.store != nil {
-		s := a.store.Snapshot().Settings
+		snap := a.store.Snapshot()
+		s := snap.Settings
 		if s.MixedPort > 0 {
 			port = s.MixedPort
 		}
 		if s.ProxyMapStartPort > 0 {
 			mapPort = s.ProxyMapStartPort
 		}
+		if s.ProxyMap {
+			count := len(proxyMapNodesForSettings(snap.Nodes, s))
+			if count > 64 {
+				count = 64
+			}
+			for i := 1; i < count; i++ {
+				p := mapPort + i
+				if p <= 65535 {
+					extraPorts = append(extraPorts, p)
+				}
+			}
+		}
 	}
 
-	ports := []int{port, mapPort}
+	seen := map[int]bool{}
+	ports := make([]int, 0, 3+len(extraPorts))
+	for _, p := range append([]int{port, clashAPIPort, mapPort}, extraPorts...) {
+		if p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
 	var steps []string
 	var ourSingboxPID int
 	if a.manager != nil && a.manager.Running() {
@@ -789,6 +870,10 @@ func (a *App) StartIperf3(options IperfStartOptions) (result IperfStartResult, e
 	if _, err := os.Stat(path); err != nil {
 		return IperfStartResult{}, fmt.Errorf("未找到 iperf3：%s", path)
 	}
+	netMode := strings.ToLower(strings.TrimSpace(options.NetworkMode))
+	if netMode != "proxy" && a.isFullTunRunning() {
+		return IperfStartResult{}, errors.New("当前已开启全局 TUN 虚拟网卡接管，无法在不关闭 TUN 的情况下绕过虚拟网卡执行纯本机直连测速；请切换为「当前网络/TUN」模式测试代理出口，或先暂停 TUN 后再测本机直连")
+	}
 	a.iperfMu.Lock()
 	if a.iperfCancel != nil {
 		a.iperfMu.Unlock()
@@ -807,7 +892,6 @@ func (a *App) StartIperf3(options IperfStartOptions) (result IperfStartResult, e
 	}
 	command := "iperf3 " + strings.Join(args, " ")
 	a.emitIperfOutput("开始执行：" + command)
-	netMode := strings.ToLower(strings.TrimSpace(options.NetworkMode))
 	var env []string
 	if netMode == "proxy" {
 		a.emitIperfOutput("网络模式：当前网络/TUN；若 TUN 已开启，测速流量将通过代理节点转发。")
@@ -996,8 +1080,23 @@ func normalizeMTRNetworkMode(mode string) string {
 	}
 }
 
+func (a *App) isFullTunRunning() bool {
+	if a == nil || a.store == nil || a.manager == nil || !a.manager.Running() {
+		return false
+	}
+	settings := a.store.Snapshot().Settings
+	if !settings.Tun {
+		return false
+	}
+	config, err := a.manager.readRuntimeConfig()
+	return err == nil && hasTunInbound(config)
+}
+
 func (a *App) mtrNetworkEnv(mode string) ([]string, string, error) {
 	if mode != "proxy" {
+		if a.isFullTunRunning() {
+			return nil, "", errors.New("当前已开启全局 TUN 虚拟网卡接管，本机直连 MTR 会被虚拟网卡捕获；请切换为「当前代理节点」追踪，或先暂停 TUN 后再执行本地直连 MTR")
+		}
 		return directNetworkEnv(os.Environ()), "追踪模式：本地直连，已清理代理环境变量", nil
 	}
 	if a == nil || a.store == nil {
@@ -1307,6 +1406,9 @@ func (a *App) localSpeedtestEnv(networkMode string) ([]string, string, error) {
 		}
 		return proxyNetworkEnv(os.Environ(), proxyURL), "已选择 HTTP 代理兼容模式，测速将使用：" + proxyURL, nil
 	default:
+		if a.isFullTunRunning() {
+			return nil, "", errors.New("当前已开启全局 TUN 虚拟网卡接管，无法在不关闭 TUN 的情况下执行纯本机直连测速；请切换为「当前网络/TUN」或「HTTP 代理」模式，或先暂停 TUN 后再测本机直连")
+		}
 		return directNetworkEnv(os.Environ()), "已清理代理环境变量，测速将使用本机直连网络", nil
 	}
 }

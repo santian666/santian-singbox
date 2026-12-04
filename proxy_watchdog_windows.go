@@ -143,19 +143,9 @@ func cleanupProxyAfterParentExit(options proxyWatchdogOptions) error {
 		logger.Info("检测到同路径的新 GUI 已启动，跳过系统代理、TUN 和状态清理")
 		return result
 	}
-	if wasEnabled {
-		if effectiveTun(settings) {
-			cleanupTunInterface(logger)
-			if settings.CircuitBreaker && strings.TrimSpace(options.Root) != "" && hasAdminPrivileges() {
-				if ksErr := enableKillSwitch(options.Root, logger, options.CorePath, options.GUIPath); ksErr != nil {
-					result = errors.Join(result, ksErr)
-				}
-			}
-		} else {
-			_ = disableKillSwitch(options.Root, logger)
-		}
-		logger.Error("检测到 GUI 异常退出且代理处于开启状态：已清除无主 TUN 网卡并保持防漏锁定（不自动恢复直连），请重新打开应用恢复或停止代理")
-		return result
+	// 保持「断电/崩溃/强杀自动释放绝不锁网」承诺：清理残留 TUN 网卡、系统代理及任何旧版持久化防火墙规则，绝不在主进程退出后写入持久化 BlockOutbound
+	if wasEnabled && effectiveTun(settings) {
+		cleanupTunInterface(logger)
 	}
 	if owned, err := systemProxyEnabledForPort(settings.MixedPort); err != nil {
 		result = errors.Join(result, fmt.Errorf("读取系统代理失败：%w", err))
@@ -167,6 +157,9 @@ func cleanupProxyAfterParentExit(options proxyWatchdogOptions) error {
 		}
 	}
 	_ = disableKillSwitch(options.Root, logger)
+	if wasEnabled {
+		logger.Info("检测到 GUI 异常退出：已完成残留内核、TUN 网卡与系统代理安全清理（动态内存 WFP 防护由系统自动释放，不留持久化锁网规则）")
+	}
 	return result
 }
 

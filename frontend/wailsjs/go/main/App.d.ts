@@ -30,6 +30,8 @@ export function ExportGroupLinks(arg1:string):Promise<string>;
 
 export function ExportNodesLinks(arg1:Array<string>):Promise<string>;
 
+export function HideWindow():Promise<void>;
+
 export function ImportBackup():Promise<Record<string, any>>;
 
 export function ImportNodes(arg1:string):Promise<Record<string, any>>;
