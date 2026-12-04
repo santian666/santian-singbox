@@ -20,6 +20,78 @@ export namespace main {
 	        this.enabled = source["enabled"];
 	    }
 	}
+	export class AppUpdateInfo {
+	    available: boolean;
+	    currentVersion: string;
+	    latestVersion: string;
+	    releaseNotes: string;
+	    downloadUrl: string;
+	    assetSize: number;
+	    assetDigest?: string;
+	    publishedAt: string;
+	    status: string;
+	    message?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AppUpdateInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.available = source["available"];
+	        this.currentVersion = source["currentVersion"];
+	        this.latestVersion = source["latestVersion"];
+	        this.releaseNotes = source["releaseNotes"];
+	        this.downloadUrl = source["downloadUrl"];
+	        this.assetSize = source["assetSize"];
+	        this.assetDigest = source["assetDigest"];
+	        this.publishedAt = source["publishedAt"];
+	        this.status = source["status"];
+	        this.message = source["message"];
+	    }
+	}
+	export class BatchTestOptions {
+	    jobId: string;
+	    metric: string;
+	    withIP: boolean;
+	    trafficMB: number;
+	    durationSec: number;
+	    useSystemProxy: boolean;
+	    directOnly: boolean;
+	    fastDelay: boolean;
+	    customTimeout?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new BatchTestOptions(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.jobId = source["jobId"];
+	        this.metric = source["metric"];
+	        this.withIP = source["withIP"];
+	        this.trafficMB = source["trafficMB"];
+	        this.durationSec = source["durationSec"];
+	        this.useSystemProxy = source["useSystemProxy"];
+	        this.directOnly = source["directOnly"];
+	        this.fastDelay = source["fastDelay"];
+	        this.customTimeout = source["customTimeout"];
+	    }
+	}
+	export class BatchTestStartResult {
+	    jobId: string;
+	    total: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new BatchTestStartResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.jobId = source["jobId"];
+	        this.total = source["total"];
+	    }
+	}
 	export class ConfigMode {
 	    mode: string;
 	    final: string;
@@ -41,6 +113,76 @@ export namespace main {
 	        this.hasDirect = source["hasDirect"];
 	        this.directHits = source["directHits"];
 	    }
+	}
+	export class ConnectionItem {
+	    id: string;
+	    host: string;
+	    destinationIp: string;
+	    port: string;
+	    network: string;
+	    type: string;
+	    rule: string;
+	    chains: string[];
+	    process: string;
+	    upload: number;
+	    download: number;
+	    start: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ConnectionItem(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.host = source["host"];
+	        this.destinationIp = source["destinationIp"];
+	        this.port = source["port"];
+	        this.network = source["network"];
+	        this.type = source["type"];
+	        this.rule = source["rule"];
+	        this.chains = source["chains"];
+	        this.process = source["process"];
+	        this.upload = source["upload"];
+	        this.download = source["download"];
+	        this.start = source["start"];
+	    }
+	}
+	export class ConnectionsSnapshot {
+	    uploadTotal: number;
+	    downloadTotal: number;
+	    count: number;
+	    connections: ConnectionItem[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ConnectionsSnapshot(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.uploadTotal = source["uploadTotal"];
+	        this.downloadTotal = source["downloadTotal"];
+	        this.count = source["count"];
+	        this.connections = this.convertValues(source["connections"], ConnectionItem);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ExternalProxyEndpoint {
 	    host: string;
@@ -86,6 +228,7 @@ export namespace main {
 	    target: string;
 	    parallel: number;
 	    mode: string;
+	    networkMode?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new IperfStartOptions(source);
@@ -96,6 +239,7 @@ export namespace main {
 	        this.target = source["target"];
 	        this.parallel = source["parallel"];
 	        this.mode = source["mode"];
+	        this.networkMode = source["networkMode"];
 	    }
 	}
 	export class IperfStartResult {
@@ -185,6 +329,8 @@ export namespace main {
 	export class MTRStartOptions {
 	    target: string;
 	    networkMode: string;
+	    protocol?: string;
+	    port?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new MTRStartOptions(source);
@@ -194,6 +340,8 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.target = source["target"];
 	        this.networkMode = source["networkMode"];
+	        this.protocol = source["protocol"];
+	        this.port = source["port"];
 	    }
 	}
 	export class MTRStartResult {
@@ -391,6 +539,7 @@ export namespace main {
 	    proxyMapStartPort: number;
 	    proxyMapGroupId: string;
 	    proxyMapGroupIds: string[];
+	    proxyMapDetour: boolean;
 	    externalProxyEndpoints: ExternalProxyEndpoint[];
 	    appProxy: boolean;
 	    appProxyTargets: AppProxyTarget[];
@@ -401,6 +550,10 @@ export namespace main {
 	    ruleUpdateInterval: string;
 	    fakeDns: boolean;
 	    autoStart: boolean;
+	    circuitBreaker: boolean;
+	    killSwitch: boolean;
+	    autoFailover: boolean;
+	    faultPopupOnHidden: boolean;
 	    theme: string;
 	
 	    static createFrom(source: any = {}) {
@@ -417,6 +570,7 @@ export namespace main {
 	        this.proxyMapStartPort = source["proxyMapStartPort"];
 	        this.proxyMapGroupId = source["proxyMapGroupId"];
 	        this.proxyMapGroupIds = source["proxyMapGroupIds"];
+	        this.proxyMapDetour = source["proxyMapDetour"];
 	        this.externalProxyEndpoints = this.convertValues(source["externalProxyEndpoints"], ExternalProxyEndpoint);
 	        this.appProxy = source["appProxy"];
 	        this.appProxyTargets = this.convertValues(source["appProxyTargets"], AppProxyTarget);
@@ -427,6 +581,10 @@ export namespace main {
 	        this.ruleUpdateInterval = source["ruleUpdateInterval"];
 	        this.fakeDns = source["fakeDns"];
 	        this.autoStart = source["autoStart"];
+	        this.circuitBreaker = source["circuitBreaker"];
+	        this.killSwitch = source["killSwitch"];
+	        this.autoFailover = source["autoFailover"];
+	        this.faultPopupOnHidden = source["faultPopupOnHidden"];
 	        this.theme = source["theme"];
 	    }
 	
@@ -451,6 +609,9 @@ export namespace main {
 	export class RuntimeState {
 	    running: boolean;
 	    appVersion: string;
+	    appLatestVersion?: string;
+	    appUpdateAvailable?: boolean;
+	    appReleaseNotes?: string;
 	    coreVersion: string;
 	    coreLatestVersion: string;
 	    coreUpdateAvailable: boolean;
@@ -466,6 +627,15 @@ export namespace main {
 	    configMode: ConfigMode;
 	    tunActive: boolean;
 	    tunStatus: string;
+	    circuitBreakerActive: boolean;
+	    circuitBreakerReason?: string;
+	    networkHealthStatus?: string;
+	    networkHealthTitle?: string;
+	    networkHealthMessage?: string;
+	    networkFaultSeq?: number;
+	    exitIp?: string;
+	    exitCountry?: string;
+	    exitMismatch?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new RuntimeState(source);
@@ -475,6 +645,9 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.running = source["running"];
 	        this.appVersion = source["appVersion"];
+	        this.appLatestVersion = source["appLatestVersion"];
+	        this.appUpdateAvailable = source["appUpdateAvailable"];
+	        this.appReleaseNotes = source["appReleaseNotes"];
 	        this.coreVersion = source["coreVersion"];
 	        this.coreLatestVersion = source["coreLatestVersion"];
 	        this.coreUpdateAvailable = source["coreUpdateAvailable"];
@@ -490,6 +663,15 @@ export namespace main {
 	        this.configMode = this.convertValues(source["configMode"], ConfigMode);
 	        this.tunActive = source["tunActive"];
 	        this.tunStatus = source["tunStatus"];
+	        this.circuitBreakerActive = source["circuitBreakerActive"];
+	        this.circuitBreakerReason = source["circuitBreakerReason"];
+	        this.networkHealthStatus = source["networkHealthStatus"];
+	        this.networkHealthTitle = source["networkHealthTitle"];
+	        this.networkHealthMessage = source["networkHealthMessage"];
+	        this.networkFaultSeq = source["networkFaultSeq"];
+	        this.exitIp = source["exitIp"];
+	        this.exitCountry = source["exitCountry"];
+	        this.exitMismatch = source["exitMismatch"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -518,6 +700,7 @@ export namespace main {
 	    useSystemProxy: boolean;
 	    directOnly: boolean;
 	    fastDelay: boolean;
+	    customTimeout?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new SpeedTestOptions(source);
@@ -530,6 +713,7 @@ export namespace main {
 	        this.useSystemProxy = source["useSystemProxy"];
 	        this.directOnly = source["directOnly"];
 	        this.fastDelay = source["fastDelay"];
+	        this.customTimeout = source["customTimeout"];
 	    }
 	}
 

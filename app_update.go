@@ -220,7 +220,7 @@ func (m *AppUpdateManager) CheckUpdate(proxyPort int) (*AppUpdateInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "SanTian-Singbox/"+AppVersion)
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	req.Header.Set("Accept", "application/vnd.github+json")
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -429,7 +429,7 @@ func downloadUpdateAsset(downloadURL string, destPath string, proxyPort int, exp
 		if err != nil {
 			return err
 		}
-		req.Header.Set("User-Agent", "SanTian-Singbox/"+AppVersion)
+		req.Header.Set("User-Agent", stealthBrowserUserAgent)
 		if existingSize > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
 		}

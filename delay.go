@@ -1110,6 +1110,7 @@ func requestDelay(ctx context.Context, client *http.Client, target string) (int,
 	if err != nil {
 		return 0, err
 	}
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1180,6 +1181,7 @@ func testCloudflareTraceGeoContext(ctx context.Context, client *http.Client) (st
 	if err != nil {
 		return "", "", err
 	}
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", err
@@ -1267,6 +1269,7 @@ func requestGeoContext(ctx context.Context, client *http.Client, endpoint string
 	if err != nil {
 		return geoResponse{}, err
 	}
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return geoResponse{}, err
@@ -1385,6 +1388,7 @@ func testOutboundIPContext(ctx context.Context, client *http.Client) (string, er
 	if err != nil {
 		return "", err
 	}
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -1603,6 +1607,7 @@ func measureMultiStreamDownload(client *http.Client, target string, duration tim
 					errMu.Unlock()
 					return
 				}
+				req.Header.Set("User-Agent", stealthBrowserUserAgent)
 				resp, err := workerClient.Do(req)
 				if err != nil {
 					errMu.Lock()
@@ -1727,6 +1732,7 @@ func measureMultiStreamUpload(client *http.Client, target string, duration time.
 					return
 				}
 				req.Header.Set("Content-Type", "application/octet-stream")
+				req.Header.Set("User-Agent", stealthBrowserUserAgent)
 				req.ContentLength = int64(len(payload))
 				resp, err := workerClient.Do(req)
 				if err != nil {

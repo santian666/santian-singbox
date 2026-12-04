@@ -377,9 +377,38 @@ func (wfpNativeBackend) FreeMemory(blob **wfpByteBlob) {
 	_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(blob)))
 }
 
+type wfpProtectionMode uint8
+
+const (
+	wfpModeOff              wfpProtectionMode = 0
+	wfpModeSystemProxyGuard wfpProtectionMode = 1 // SystemProxy: block non-core WebRTC STUN/TURN, QUIC UDP:443, DoT/DoQ 853
+	wfpModeTunLeakGuard     wfpProtectionMode = 2 // TUN (CircuitBreaker off): block non-TUN DNS 53/853, WebRTC STUN/TURN, QUIC UDP:443
+	wfpModeTunFull          wfpProtectionMode = 3 // TUN (CircuitBreaker on): leak guard + catch-all non-TUN internet block
+)
+
+func (m wfpProtectionMode) label() string {
+	switch m {
+	case wfpModeSystemProxyGuard:
+		return "系统代理防 WebRTC/QUIC/加密DNS 泄露模式"
+	case wfpModeTunLeakGuard:
+		return "TUN 常驻防 DNS/WebRTC 泄露模式"
+	case wfpModeTunFull:
+		return "TUN 全量防泄露与断网熔断模式"
+	default:
+		return "未开启"
+	}
+}
+
+var wfpWebRTCSTUNPorts = []uint16{
+	3478, 3479, 3480, 3481,
+	5349,
+	19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
+}
+
 type wfpKillSwitchState struct {
 	mu          sync.Mutex
 	active      bool
+	mode        wfpProtectionMode
 	engine      uintptr
 	sublayerKey windows.GUID
 	corePath    string
@@ -388,13 +417,29 @@ type wfpKillSwitchState struct {
 }
 
 var (
-	wfpKS              = &wfpKillSwitchState{}
-	activeWFPBackend   wfpBackend = wfpNativeBackend{}
+	wfpKS                      = &wfpKillSwitchState{}
+	activeWFPBackend wfpBackend = wfpNativeBackend{}
 )
 
-func shouldUseAlwaysOnWFPKillSwitch(settings Settings) bool {
+func wfpProtectionModeForSettings(settings Settings) wfpProtectionMode {
+	if runtime.GOOS != "windows" {
+		return wfpModeOff
+	}
 	normalizeSettings(&settings)
-	return runtime.GOOS == "windows" && settings.Tun && settings.CircuitBreaker
+	if settings.Tun {
+		if settings.CircuitBreaker {
+			return wfpModeTunFull
+		}
+		return wfpModeTunLeakGuard
+	}
+	if settings.SystemProxy && !effectiveTun(settings) {
+		return wfpModeSystemProxyGuard
+	}
+	return wfpModeOff
+}
+
+func shouldUseAlwaysOnWFPKillSwitch(settings Settings) bool {
+	return wfpProtectionModeForSettings(settings) == wfpModeTunFull
 }
 
 func normalizeWFPExecutablePath(path string) string {
@@ -467,8 +512,15 @@ func parseWFPV6AddrMask(cidr string) (wfpV6AddrAndMask, error) {
 }
 
 func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error {
+	return enableWFPProtection(wfpModeTunFull, logger, corePath, appPath)
+}
+
+func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string, appPath string) error {
 	if runtime.GOOS != "windows" {
 		return nil
+	}
+	if mode == wfpModeOff {
+		return disableWFPKillSwitch(logger)
 	}
 	if !checkAdminPrivileges() {
 		return errors.New("缺少管理员权限，无法启动 WFP 内核防泄露")
@@ -492,6 +544,7 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	defer wfpKS.mu.Unlock()
 
 	if wfpKS.active && wfpKS.engine != 0 &&
+		wfpKS.mode == mode &&
 		strings.EqualFold(wfpKS.corePath, resolvedCore) &&
 		strings.EqualFold(wfpKS.appPath, resolvedApp) {
 		return nil
@@ -561,7 +614,7 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	if err != nil {
 		return err
 	}
-	subDesc, err := windows.UTF16PtrFromString("Dynamic TUN anti-leak filter container")
+	subDesc, err := windows.UTF16PtrFromString("Dynamic anti-leak filter container")
 	if err != nil {
 		return err
 	}
@@ -579,7 +632,7 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	runtime.KeepAlive(subName)
 	runtime.KeepAlive(subDesc)
 
-	filterCount, err := installWFPKillSwitchFilters(backend, engine, sublayerKey, coreBlob, appBlob)
+	filterCount, err := installWFPProtectionFilters(backend, engine, sublayerKey, coreBlob, appBlob, mode)
 	if err != nil {
 		return err
 	}
@@ -592,6 +645,7 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	// Replace any older session atomically after the new dynamic session is live.
 	oldEngine := wfpKS.engine
 	wfpKS.active = true
+	wfpKS.mode = mode
 	wfpKS.engine = engine
 	wfpKS.sublayerKey = sublayerKey
 	wfpKS.corePath = resolvedCore
@@ -602,17 +656,18 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	}
 
 	if logger != nil {
-		logger.Info("【WFP 内核防泄露】已启用动态内存防护会话（%d 条内核规则，纯内存运行：0ms 零泄漏拦截 + 断电/重启自动释放不锁网）", filterCount)
+		logger.Info("【WFP 内核防泄露】已启用 %s（%d 条内核规则，纯内存运行：0ms 零泄漏拦截 + 断电/重启自动释放不锁网）", mode.label(), filterCount)
 	}
 	return nil
 }
 
-func installWFPKillSwitchFilters(
+func installWFPProtectionFilters(
 	backend wfpBackend,
 	engine uintptr,
 	sublayerKey windows.GUID,
 	coreBlob *wfpByteBlob,
 	appBlob *wfpByteBlob,
+	mode wfpProtectionMode,
 ) (int, error) {
 	count := 0
 	addFilter := func(name string, layer windows.GUID, weight uint8, actionType uint32, conds []wfpFilterCondition0, keepAlive ...any) error {
@@ -656,6 +711,31 @@ func installWFPKillSwitchFilters(
 		}
 		count++
 		return nil
+	}
+
+	addProtoPortBlock := func(prefix string, protoName string, protoNum uint8, port uint16) error {
+		cond := []wfpFilterCondition0{
+			{
+				fieldKey:  wfpConditionIPProtocol,
+				matchType: wfpMatchEqual,
+				conditionValue: wfpConditionValue0{
+					typ:   wfpDataTypeUint8,
+					value: uintptr(protoNum),
+				},
+			},
+			{
+				fieldKey:  wfpConditionIPRemotePort,
+				matchType: wfpMatchEqual,
+				conditionValue: wfpConditionValue0{
+					typ:   wfpDataTypeUint16,
+					value: uintptr(port),
+				},
+			},
+		}
+		if err := addFilter(prefix+" "+protoName+" V4", wfpLayerALEAuthConnectV4, wfpWeightBlockDNSLeak, wfpActionBlock, cond); err != nil {
+			return err
+		}
+		return addFilter(prefix+" "+protoName+" V6", wfpLayerALEAuthConnectV6, wfpWeightBlockDNSLeak, wfpActionBlock, cond)
 	}
 
 	// 1. Weight 15 (Highest): Loopback (127.0.0.1 / ::1) on V4 & V6
@@ -714,45 +794,65 @@ func installWFPKillSwitchFilters(
 		}
 	}
 
+	isTunMode := mode == wfpModeTunFull || mode == wfpModeTunLeakGuard
+
 	// 4. Weight 15: SanTian TUN interface local addresses (172.19.0.1/32 & fdfe:dcba:9876::1/128).
 	// When sing-box crashes and Wintun tears down SanTian, these source IPs vanish immediately -> 0ms drop on physical NICs.
-	tunV4, err := parseWFPV4AddrMask(wfpTunLocalIPv4)
-	if err != nil {
-		return count, err
-	}
-	tunV4Cond := []wfpFilterCondition0{
-		{
-			fieldKey:  wfpConditionIPLocalAddress,
-			matchType: wfpMatchEqual,
-			conditionValue: wfpConditionValue0{
-				typ:   wfpDataTypeV4Mask,
-				value: uintptr(unsafe.Pointer(&tunV4)),
+	if isTunMode {
+		tunV4, err := parseWFPV4AddrMask(wfpTunLocalIPv4)
+		if err != nil {
+			return count, err
+		}
+		tunV4Cond := []wfpFilterCondition0{
+			{
+				fieldKey:  wfpConditionIPLocalAddress,
+				matchType: wfpMatchEqual,
+				conditionValue: wfpConditionValue0{
+					typ:   wfpDataTypeV4Mask,
+					value: uintptr(unsafe.Pointer(&tunV4)),
+				},
 			},
-		},
-	}
-	if err := addFilter("SanTian WFP Permit TUN Local V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, tunV4Cond, &tunV4); err != nil {
-		return count, err
+		}
+		if err := addFilter("SanTian WFP Permit TUN Local V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, tunV4Cond, &tunV4); err != nil {
+			return count, err
+		}
+
+		tunV6, err := parseWFPV6AddrMask(wfpTunLocalIPv6)
+		if err != nil {
+			return count, err
+		}
+		tunV6Cond := []wfpFilterCondition0{
+			{
+				fieldKey:  wfpConditionIPLocalAddress,
+				matchType: wfpMatchEqual,
+				conditionValue: wfpConditionValue0{
+					typ:   wfpDataTypeV6Mask,
+					value: uintptr(unsafe.Pointer(&tunV6)),
+				},
+			},
+		}
+		if err := addFilter("SanTian WFP Permit TUN Local V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, tunV6Cond, &tunV6); err != nil {
+			return count, err
+		}
+
+		// 5a. Weight 12: Anti-DNS-Leak Guard (blocks UDP/TCP port 53 outside TUN/Core/Loopback, even to LAN router 192.168.1.1:53 & fe80::1:53)
+		for _, proto := range []struct {
+			name string
+			num  uint8
+		}{
+			{"UDP", wfpIPProtoUDP},
+			{"TCP", wfpIPProtoTCP},
+		} {
+			if err := addProtoPortBlock("SanTian WFP Block Non-TUN DNS", proto.name, proto.num, 53); err != nil {
+				return count, err
+			}
+		}
 	}
 
-	tunV6, err := parseWFPV6AddrMask(wfpTunLocalIPv6)
-	if err != nil {
-		return count, err
-	}
-	tunV6Cond := []wfpFilterCondition0{
-		{
-			fieldKey:  wfpConditionIPLocalAddress,
-			matchType: wfpMatchEqual,
-			conditionValue: wfpConditionValue0{
-				typ:   wfpDataTypeV6Mask,
-				value: uintptr(unsafe.Pointer(&tunV6)),
-			},
-		},
-	}
-	if err := addFilter("SanTian WFP Permit TUN Local V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, tunV6Cond, &tunV6); err != nil {
-		return count, err
-	}
-
-	// 5. Weight 12: Anti-DNS-Leak Guard (blocks UDP/TCP port 53 outside TUN/Core/Loopback, even to LAN router 192.168.1.1:53)
+	// 5b. Weight 12 (Active in BOTH System Proxy & TUN modes):
+	// - Block Encrypted DNS (DoT/DoQ UDP & TCP 853) bypassing proxy/TUN
+	// - Block Direct QUIC/HTTP3/DoH3 (UDP 443) so browsers route 100% of HTTPS & DoH through proxy/TUN
+	// - Block WebRTC STUN/TURN (UDP & TCP 3478-3481, 5349, 19302-19309) on physical NICs (IPv4 & IPv6)
 	for _, proto := range []struct {
 		name string
 		num  uint8
@@ -760,30 +860,25 @@ func installWFPKillSwitchFilters(
 		{"UDP", wfpIPProtoUDP},
 		{"TCP", wfpIPProtoTCP},
 	} {
-		dnsCond := []wfpFilterCondition0{
-			{
-				fieldKey:  wfpConditionIPProtocol,
-				matchType: wfpMatchEqual,
-				conditionValue: wfpConditionValue0{
-					typ:   wfpDataTypeUint8,
-					value: uintptr(proto.num),
-				},
-			},
-			{
-				fieldKey:  wfpConditionIPRemotePort,
-				matchType: wfpMatchEqual,
-				conditionValue: wfpConditionValue0{
-					typ:   wfpDataTypeUint16,
-					value: uintptr(53),
-				},
-			},
-		}
-		if err := addFilter("SanTian WFP Block Non-TUN DNS "+proto.name+" V4", wfpLayerALEAuthConnectV4, wfpWeightBlockDNSLeak, wfpActionBlock, dnsCond); err != nil {
+		if err := addProtoPortBlock("SanTian WFP Block Encrypted DNS", proto.name, proto.num, 853); err != nil {
 			return count, err
 		}
-		if err := addFilter("SanTian WFP Block Non-TUN DNS "+proto.name+" V6", wfpLayerALEAuthConnectV6, wfpWeightBlockDNSLeak, wfpActionBlock, dnsCond); err != nil {
+	}
+	if err := addProtoPortBlock("SanTian WFP Block Direct QUIC", "UDP", wfpIPProtoUDP, 443); err != nil {
+		return count, err
+	}
+	for _, stunPort := range wfpWebRTCSTUNPorts {
+		prefix := fmt.Sprintf("SanTian WFP Block WebRTC STUN %d", stunPort)
+		if err := addProtoPortBlock(prefix, "UDP", wfpIPProtoUDP, stunPort); err != nil {
 			return count, err
 		}
+		if err := addProtoPortBlock(prefix, "TCP", wfpIPProtoTCP, stunPort); err != nil {
+			return count, err
+		}
+	}
+
+	if mode != wfpModeTunFull {
+		return count, nil
 	}
 
 	// 6. Weight 10: Private LAN, link-local, local multicast/broadcast
@@ -902,6 +997,7 @@ func disableWFPKillSwitch(logger *Logger) error {
 		}
 	}
 	wfpKS.active = false
+	wfpKS.mode = wfpModeOff
 	wfpKS.engine = 0
 	wfpKS.sublayerKey = windows.GUID{}
 	wfpKS.corePath = ""
@@ -917,4 +1013,13 @@ func isWFPKillSwitchActive() bool {
 	wfpKS.mu.Lock()
 	defer wfpKS.mu.Unlock()
 	return wfpKS.active && wfpKS.engine != 0
+}
+
+func currentWFPProtectionMode() wfpProtectionMode {
+	wfpKS.mu.Lock()
+	defer wfpKS.mu.Unlock()
+	if !wfpKS.active || wfpKS.engine == 0 {
+		return wfpModeOff
+	}
+	return wfpKS.mode
 }

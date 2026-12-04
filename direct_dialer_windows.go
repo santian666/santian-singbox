@@ -317,6 +317,7 @@ func resolveViaDoH(ctx context.Context, host string) (string, error) {
 				return
 			}
 			req.Header.Set("Accept", "application/json")
+			req.Header.Set("User-Agent", stealthBrowserUserAgent)
 			resp, err := client.Do(req)
 			if err != nil {
 				ch <- res{err: err}

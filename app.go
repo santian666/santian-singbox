@@ -2776,7 +2776,7 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		_ = disableKillSwitch(a.root, a.logger)
 		a.markTunConnectivityHealthy(settings)
 		a.clearNetworkHealth()
-		a.refreshEnvironmentOnSwitch(restartNeeded || current.Mode != settings.Mode || effectiveTun(settings) || settings.FakeDNS)
+		a.refreshEnvironmentOnSwitch(restartNeeded || current.Mode != settings.Mode || current.SystemProxy != settings.SystemProxy || effectiveTun(settings) || settings.FakeDNS)
 		if restartNeeded {
 			if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
 				a.verifyActiveExitIPAsync(state.SelectedID, node, settings.MixedPort)
@@ -2792,7 +2792,7 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 	if err := a.store.UpdateSettings(settings); err != nil {
 		return err
 	}
-	a.logger.Info("设置已保存：模式=%s，系统代理=%v，TUN=%v，端口=%d，代理映射=%v，映射起始端口=%d，应用接管=%v，规则源=%s，FakeDNS=%v，自启动=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.MixedPort, settings.ProxyMap, settings.ProxyMapStartPort, settings.AppProxy, settings.RuleSource, settings.FakeDNS, settings.AutoStart)
+	a.logger.Info("设置已保存：模式=%s，系统代理=%v，TUN=%v，防泄露熔断=%v，端口=%d，代理映射=%v，映射起始端口=%d，应用接管=%v，规则源=%s，FakeDNS=%v，自启动=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.CircuitBreaker, settings.MixedPort, settings.ProxyMap, settings.ProxyMapStartPort, settings.AppProxy, settings.RuleSource, settings.FakeDNS, settings.AutoStart)
 	if shouldRunProxy(settings) {
 		a.logger.Info("设置要求开启代理入口，开始启动 sing-box：模式=%s，系统代理=%v，TUN=%v，代理映射=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.ProxyMap)
 		state.Settings = settings
@@ -2818,7 +2818,7 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		a.markTunConnectivityHealthy(state.Settings)
 		a.clearNetworkHealth()
 		a.initTrafficBaseline(state.SelectedID, state.Nodes)
-		a.refreshEnvironmentOnSwitch(effectiveTun(state.Settings) || state.Settings.FakeDNS)
+		a.refreshEnvironmentOnSwitch(shouldRunProxy(state.Settings) || state.Settings.FakeDNS)
 		if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
 			a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
 		}
@@ -3522,6 +3522,9 @@ func (a *App) startLocked() error {
 	a.syncAlwaysOnWFPKillSwitch(state.Settings)
 	if err := a.manager.Start(state); err != nil {
 		a.logger.Error("启动失败：%v", err)
+		if !(effectiveTun(state.Settings) && state.Settings.CircuitBreaker) {
+			_ = disableWFPKillSwitch(a.logger)
+		}
 		a.enableTunKillSwitchIfConfigured(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
 		a.setNetworkHealth("core_down", "代理内核启动失败（防漏保护生效中）", fmt.Sprintf("sing-box 启动失败：%v。已保持断网防漏锁定，请切换节点或检查配置后重试。", err), true)
@@ -3532,7 +3535,7 @@ func (a *App) startLocked() error {
 	a.markTunConnectivityHealthy(state.Settings)
 	a.clearNetworkHealth()
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
-	a.refreshEnvironmentOnSwitch(effectiveTun(state.Settings) || state.Settings.FakeDNS)
+	a.refreshEnvironmentOnSwitch(shouldRunProxy(state.Settings) || state.Settings.FakeDNS)
 	if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
 		a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
 	}
@@ -4564,7 +4567,8 @@ func (a *App) syncAlwaysOnWFPKillSwitch(settings Settings) bool {
 		return false
 	}
 	normalizeSettings(&settings)
-	if !shouldUseAlwaysOnWFPKillSwitch(settings) || !checkAdminPrivileges() {
+	mode := wfpProtectionModeForSettings(settings)
+	if mode == wfpModeOff || !checkAdminPrivileges() {
 		_ = disableWFPKillSwitch(a.logger)
 		return false
 	}
@@ -4573,9 +4577,9 @@ func (a *App) syncAlwaysOnWFPKillSwitch(settings Settings) bool {
 		corePath = a.manager.corePath
 	}
 	exePath, _ := os.Executable()
-	if err := enableWFPKillSwitch(a.logger, corePath, exePath); err != nil {
+	if err := enableWFPProtection(mode, a.logger, corePath, exePath); err != nil {
 		if a.logger != nil {
-			a.logger.Warn("【WFP 内核防泄露】启动失败，已自动回退到 Windows 防火墙应急断网保护：%v", err)
+			a.logger.Warn("【WFP 内核防泄露】启动 %s 失败：%v", mode.label(), err)
 		}
 		return false
 	}

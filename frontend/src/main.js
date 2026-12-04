@@ -1604,9 +1604,9 @@ var ia = ln((an, sn) => {
                 <input id="autoStart" type="checkbox" />
                 <span>开机自启动</span>
               </label>
-              <label class="switch" title="开启完整 TUN 模式时启用 Windows 内核 WFP 动态内存防泄露（纯内存运行，断电重启自动释放不锁网），拦截非代理直连与非 TUN 的 DNS 泄露；内核意外退出时自动阻断外网防止真实 IP 暴露">
-                <input id="circuitBreaker" type="checkbox" />
-                <span>内核级防泄露保护（TUN）</span>
+              <label class="switch" title="系统代理与 TUN 模式下常驻内核动态防 DNS / WebRTC 泄露；开启此项后，TUN 内核异常退出或断联时额外自动阻断非代理外网，防止真实 IP 暴露（纯内存运行，断电重启自动释放不锁网）">
+                <input id="circuitBreaker" type="checkbox" checked />
+                <span>内核级防泄露熔断保护（TUN）</span>
               </label>
               <label class="switch" title="界面最小化到右下角托盘时，若遇到节点失联或内核异常自动弹出主窗口并闪烁任务栏">
                 <input id="faultPopupOnHidden" type="checkbox" checked />

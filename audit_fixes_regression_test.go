@@ -1161,3 +1161,198 @@ func TestTryAutoRepairOutboundConfigCleansProxyMapDNSDetourAndTracksRemovedTags(
 		t.Fatalf("expected repairedRemovedTags to include %q, got %v", badPMTag, mgr.repairedRemovedTags)
 	}
 }
+
+func TestLegacyStoreBackfillsCircuitBreakerTrue(t *testing.T) {
+	tmpDir := t.TempDir()
+	statePath := filepath.Join(tmpDir, "state.dat")
+
+	// Legacy plaintext JSON without "circuitBreaker" key must backfill CircuitBreaker = true.
+	legacyJSON := []byte(`{"settings":{"mode":"rule","mixedPort":20808}}`)
+	if err := os.WriteFile(statePath, legacyJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(statePath)
+	if err != nil {
+		t.Fatalf("NewStore failed on legacy JSON: %v", err)
+	}
+	if !store.Snapshot().Settings.CircuitBreaker {
+		t.Fatal("expected legacy JSON missing circuitBreaker key to backfill CircuitBreaker=true")
+	}
+
+	// Explicit circuitBreaker=false must still be preserved when explicitly set by user.
+	explicitOffJSON := []byte(`{"settings":{"mode":"rule","mixedPort":20808,"circuitBreaker":false}}`)
+	if err := os.WriteFile(statePath, explicitOffJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	storeOff, err := NewStore(statePath)
+	if err != nil {
+		t.Fatalf("NewStore failed on explicit circuitBreaker=false JSON: %v", err)
+	}
+	if storeOff.Snapshot().Settings.CircuitBreaker {
+		t.Fatal("expected explicit circuitBreaker=false to be preserved")
+	}
+}
+
+func TestSystemProxyAndTunAntiLeakAndStealthConfigPassesRealSingBox(t *testing.T) {
+	realCore := filepath.Join(".", "bin", "sing-box.exe")
+	tmpDir := t.TempDir()
+	ruleDir := filepath.Join(tmpDir, "rules")
+	if err := os.MkdirAll(ruleDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Create valid minimal rule-set files so both rule & global configs validate end-to-end.
+	emptyDomainRule := []byte(`{"version":3,"rules":[{"domain_suffix":["example.cn"]}]}`)
+	emptyIPRule := []byte(`{"version":3,"rules":[{"ip_cidr":["114.114.114.114/32"]}]}`)
+	for _, fn := range []string{"loyalsoldier-proxy.json", "loyalsoldier-direct.json", "loyalsoldier-china.json"} {
+		if err := os.WriteFile(filepath.Join(ruleDir, fn), emptyDomainRule, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ruleDir, "geoip-cn.json"), emptyIPRule, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(tmpDir, "cache.db")
+
+	httpsNode := Node{
+		ID:      "node-https",
+		GroupID: defaultGroupID,
+		Name:    "SG-HTTPS",
+		Type:    "http",
+		Address: "203.0.113.88",
+		Port:    443,
+		Outbound: map[string]interface{}{
+			"type":        "http",
+			"server":      "203.0.113.88",
+			"server_port": 443,
+			"tls": map[string]interface{}{
+				"enabled":     true,
+				"server_name": "cdn.example.com",
+			},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		mode        string
+		systemProxy bool
+		tun         bool
+	}{
+		{"SystemProxy_Rule", "rule", true, false},
+		{"SystemProxy_Global", "global", true, false},
+		{"Tun_Rule", "rule", false, true},
+		{"Tun_Global", "global", false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := defaultSettings()
+			settings.Mode = tc.mode
+			settings.SystemProxy = tc.systemProxy
+			settings.Tun = tc.tun
+			settings.RuleSource = ruleSourceLoyalsoldier
+
+			cfg, err := BuildSingBoxConfig(PersistState{
+				SelectedID: httpsNode.ID,
+				Nodes:      []Node{httpsNode},
+				Settings:   settings,
+			}, httpsNode, cachePath)
+			if err != nil {
+				t.Fatalf("BuildSingBoxConfig(%s) failed: %v", tc.name, err)
+			}
+
+			// 1. HTTPS outbound must auto-enable Chrome uTLS stealth fingerprint.
+			foundHTTPSStealth := false
+			for _, ob := range cfg["outbounds"].([]map[string]interface{}) {
+				if ob["tag"] == httpsNode.ID {
+					tlsMap, _ := ob["tls"].(map[string]interface{})
+					utlsMap, _ := tlsMap["utls"].(map[string]interface{})
+					if utlsMap != nil && utlsMap["enabled"] == true && utlsMap["fingerprint"] == "chrome" {
+						foundHTTPSStealth = true
+					}
+				}
+			}
+			if !foundHTTPSStealth {
+				t.Fatalf("%s: expected HTTPS outbound to default to Chrome uTLS fingerprint", tc.name)
+			}
+
+			// 2. Both mixed-in (SystemProxy) and tun-in (TUN) must block STUN (protocol + ports), DoT 853, and domestic DoH.
+			route := cfg["route"].(map[string]interface{})
+			rules := route["rules"].([]map[string]interface{})
+			wantInbound := "mixed-in"
+			if tc.tun {
+				wantInbound = "tun-in"
+			}
+			var hasSTUNProto, hasSTUNPorts, hasDoT853, hasDoHDomains, hasDoHIPs bool
+			antiDetectIdx := -1
+			loyalsoldierDirectIdx := -1
+			for idx, r := range rules {
+				inbounds := configStringValues(r["inbound"])
+				if r["action"] == "reject" && stringSliceContains(inbounds, wantInbound) {
+					if r["protocol"] == "stun" {
+						hasSTUNProto = true
+					}
+					if ports, ok := r["port"].([]int); ok {
+						for _, p := range ports {
+							if p == 19302 {
+								hasSTUNPorts = true
+							}
+							if p == 853 && r["ip_cidr"] == nil {
+								hasDoT853 = true
+							}
+						}
+					}
+					if stringSliceContains(configStringValues(r["domain"]), "dns.alidns.com") {
+						hasDoHDomains = true
+					}
+					if stringSliceContains(configStringValues(r["ip_cidr"]), "223.5.5.5/32") {
+						hasDoHIPs = true
+					}
+				}
+				if r["outbound"] == "proxy" {
+					suffixes := configStringValues(r["domain_suffix"])
+					if stringSliceContains(suffixes, "recaptcha.net") &&
+						stringSliceContains(suffixes, "gstatic.com") &&
+						stringSliceContains(suffixes, "tiktokrow-cdn.com") &&
+						stringSliceContains(suffixes, "browserleaks.org") &&
+						stringSliceContains(suffixes, "pixelscan.net") {
+						antiDetectIdx = idx
+					}
+				}
+				if r["rule_set"] == "loyalsoldier-direct" {
+					loyalsoldierDirectIdx = idx
+				}
+				if kw := configStringValues(r["domain_keyword"]); stringSliceContains(kw, "bytedance") {
+					t.Fatalf("%s: fallback domain_keyword must not contain overly broad 'bytedance' (breaks overseas TikTok)", tc.name)
+				}
+			}
+			if !hasSTUNProto || !hasSTUNPorts || !hasDoT853 || !hasDoHDomains || !hasDoHIPs {
+				t.Fatalf("%s: missing anti-leak rules on %s: stunProto=%v stunPorts=%v dot853=%v dohDom=%v dohIP=%v",
+					tc.name, wantInbound, hasSTUNProto, hasSTUNPorts, hasDoT853, hasDoHDomains, hasDoHIPs)
+			}
+			if antiDetectIdx < 0 || loyalsoldierDirectIdx < 0 || antiDetectIdx >= loyalsoldierDirectIdx {
+				t.Fatalf("%s: anti-detect domain suffixes must precede loyalsoldier-direct (antiDetect=%d, direct=%d)",
+					tc.name, antiDetectIdx, loyalsoldierDirectIdx)
+			}
+
+			// 3. ValidateRuntimeSettings & real sing-box check must accept the generated config.
+			cfgPath := filepath.Join(tmpDir, "sing-box-"+tc.name+".json")
+			raw, err := json.MarshalIndent(cfg, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewSingBoxManager(tmpDir, realCore, cfgPath, cachePath, nil)
+			if err := mgr.ValidateRuntimeSettings(settings); err != nil {
+				t.Fatalf("%s: ValidateRuntimeSettings rejected config: %v", tc.name, err)
+			}
+			if fileExists(realCore) {
+				cmd := exec.Command(realCore, "check", "-c", cfgPath)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%s: real sing-box check rejected config: %v\n%s", tc.name, err, string(out))
+				}
+			}
+		})
+	}
+}

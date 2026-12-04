@@ -94,15 +94,33 @@ var domesticDoHBypassDomains = []string{
 	"dns.alidns.com",
 	"doh.pub",
 	"sm2.doh.pub",
+	"dot.pub",
 	"dns.pub",
 	"doh.360.cn",
+	"dot.360.cn",
+	"dns.rubyfish.cn",
 }
 
 var domesticDoHBypassIPCIDRs = []string{
 	"223.5.5.5/32",
 	"223.6.6.6/32",
+	"2400:3200::1/128",
+	"2400:3200:baba::1/128",
 	"1.12.12.12/32",
 	"120.53.53.53/32",
+	"119.29.29.29/32",
+	"182.254.116.116/32",
+	"114.114.114.114/32",
+	"114.114.115.115/32",
+	"180.76.76.76/32",
+}
+
+var stealthBrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+var webRTCSTUNBlockPorts = []int{
+	3478, 3479, 3480, 3481,
+	5349,
+	19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
 }
 
 var tunBlockIPCIDRs = []string{
@@ -2607,8 +2625,13 @@ func hasGlobalModeBlockRule(config map[string]interface{}) bool {
 
 func isTunStabilityBlockRule(rule map[string]interface{}) bool {
 	inbounds := configStringValues(rule["inbound"])
-	if !stringSliceContains(inbounds, "tun-in") {
+	if len(inbounds) == 0 {
 		return false
+	}
+	for _, ib := range inbounds {
+		if ib != "tun-in" && ib != "mixed-in" && !strings.HasPrefix(ib, "proxy-map-in-") {
+			return false
+		}
 	}
 	return rule["port"] != nil ||
 		rule["ip_cidr"] != nil ||
@@ -3390,34 +3413,249 @@ var aiAntiDetectProxyDomainSuffixes = []string{
 	"claude.com",
 	"clau.de",
 	"claudeusercontent.com",
-	// OpenAI / ChatGPT
+	// OpenAI / ChatGPT / Sora
 	"openai.com",
 	"chatgpt.com",
 	"oaistatic.com",
 	"oaiusercontent.com",
 	"sora.com",
-	// Google Gemini / AI Studio / DeepMind
+	// Google / BotGuard / Gstatic / GoogleAPIs / YouTube（防止 Loyalsoldier 直连 gstatic/recaptcha 导致出口 IP 割裂）
+	"google.com",
+	"gstatic.com",
+	"googleapis.com",
+	"1e100.net",
+	"gvt1.com",
+	"gvt2.com",
+	"pki.goog",
+	"youtube.com",
+	"ytimg.com",
+	"ggpht.com",
+	"googlevideo.com",
+	"google-analytics.com",
+	"googletagmanager.com",
+	"googlesyndication.com",
+	"doubleclick.net",
 	"gemini.google.com",
 	"generativelanguage.googleapis.com",
 	"aistudio.google.com",
 	"makersuite.google.com",
 	"deepmind.com",
 	"deepmind.google",
-	// 其他主流 AI 工具
+	// 其他主流 AI 与海外社交开发平台
 	"x.ai",
+	"x.com",
+	"twitter.com",
+	"twimg.com",
 	"grok.com",
 	"perplexity.ai",
 	"cursor.sh",
 	"cursor.com",
-	// 人机校验、风控与支付接口（必须与 AI 主站保持同一出口 IP，防止风控封号）
+	"github.com",
+	"githubusercontent.com",
+	"githubassets.com",
+	"discord.com",
+	"discordapp.com",
+	"discord.gg",
+	"telegram.org",
+	"t.me",
+	"reddit.com",
+	"redd.it",
+	"redditstatic.com",
+	"facebook.com",
+	"fbcdn.net",
+	"instagram.com",
+	"cdninstagram.com",
+	"whatsapp.com",
+	"threads.net",
+	// TikTok / 字节海外 / 跨境电商全链路（防止 tiktokrow-cdn / lazada / aliexpress 被归入国内直连触发风控）
+	"tiktok.com",
+	"tiktokv.com",
+	"tiktokcdn.com",
+	"tiktokcdn-us.com",
+	"tiktokcdn-eu.com",
+	"tiktokrow-cdn.com",
+	"tiktoknewaccount.com",
+	"ttwstatic.com",
+	"byteoversea.com",
+	"ibytedtos.com",
+	"ibyteimg.com",
+	"sgsnssdk.com",
+	"musical.ly",
+	"capcut.com",
+	"shopee.com",
+	"shopee.sg",
+	"shopee.tw",
+	"shopee.co.th",
+	"shopee.co.id",
+	"shopee.com.my",
+	"shopee.ph",
+	"shopee.vn",
+	"shopee.com.br",
+	"shopeemobile.com",
+	"shp.ee",
+	"lazada.com",
+	"lazada.sg",
+	"lazada.co.th",
+	"lazada.co.id",
+	"lazada.com.my",
+	"lazada.com.ph",
+	"lazada.vn",
+	"aliexpress.com",
+	"temu.com",
+	"shein.com",
+	"amazon.com",
+	"amazon.co.jp",
+	"amazon.co.uk",
+	"amazon.de",
+	"ssl-images-amazon.com",
+	"shopify.com",
+	"myshopify.com",
+	"shopifycdn.com",
+	"ebay.com",
+	"etsy.com",
+	// 人机校验、反爬虫指纹、风控评分、身份认证与支付网关（必须与主站保持 100% 同一出口 IP 与同地区 DNS）
 	"challenges.cloudflare.com",
 	"turnstile.cloudflare.com",
+	"recaptcha.net",
 	"hcaptcha.com",
 	"arkoselabs.com",
 	"funcaptcha.com",
+	"datadome.co",
+	"captcha-delivery.com",
+	"kasada.io",
+	"perimeterx.net",
+	"px-cdn.net",
+	"px-cloud.net",
+	"pxchk.net",
+	"fingerprint.com",
+	"fpjs.io",
+	"fpnpmcdn.net",
+	"openfpcdn.io",
+	"sift.com",
+	"siftscience.com",
+	"online-metrix.net",
+	"threatmetrix.com",
+	"iovation.com",
+	"kount.com",
+	"signifyd.com",
+	"riskified.com",
+	"forter.com",
+	"seon.io",
+	"castle.io",
+	"maxmind.com",
 	"intercom.io",
 	"intercomcdn.com",
+	"sentry.io",
 	"stripe.com",
+	"stripecdn.com",
+	"stripe.network",
+	"paypal.com",
+	"paypalobjects.com",
+	"braintreegateway.com",
+	"braintree-api.com",
+	"adyen.com",
+	"checkout.com",
+	"auth0.com",
+	"okta.com",
+	"clerk.com",
+	"clerk.accounts.dev",
+	"workos.com",
+	"stytch.com",
+	"gs-loc.apple.com",
+	// IP / DNS / WebRTC / 浏览器指纹与代理伪装检测站（防止 myip.la / ifconfig.cc / checkip.pw 等走直连暴露真实 IP）
+	"browserleaks.com",
+	"browserleaks.org",
+	"browserleaks.net",
+	"ipleak.net",
+	"dnsleaktest.com",
+	"dnsleak.com",
+	"whoer.net",
+	"whoerip.com",
+	"pixelscan.net",
+	"iphey.com",
+	"scamalytics.com",
+	"ping0.cc",
+	"ipinfo.io",
+	"ipify.org",
+	"ip-api.com",
+	"ipapi.co",
+	"ipapi.is",
+	"ipdata.co",
+	"ipqualityscore.com",
+	"spur.us",
+	"proxydetect.live",
+	"incolumitas.com",
+	"creepjs.com",
+	"amiunique.org",
+	"coveryourtracks.eff.org",
+	"ifconfig.me",
+	"ifconfig.co",
+	"ifconfig.cc",
+	"icanhazip.com",
+	"ident.me",
+	"myip.com",
+	"myip.la",
+	"checkip.pw",
+	"checkip.amazonaws.com",
+	"whatismyipaddress.com",
+	"bgp.he.net",
+}
+
+func activeProxyInboundTags(settings Settings, proxyMapCount int) []string {
+	tags := []string{"mixed-in"}
+	if effectiveTun(settings) {
+		tags = append(tags, "tun-in")
+	}
+	if settings.ProxyMap && proxyMapCount > 0 {
+		for index := 0; index < proxyMapCount; index++ {
+			tags = append(tags, proxyMapInboundTag(index))
+		}
+	}
+	return tags
+}
+
+func buildUniversalAntiLeakRouteRules(settings Settings, inboundTags []string) []map[string]interface{} {
+	if len(inboundTags) == 0 {
+		return nil
+	}
+	selfPorts := []int{clashAPIPort}
+	if settings.MixedPort > 0 && settings.MixedPort != clashAPIPort {
+		selfPorts = append([]int{settings.MixedPort}, selfPorts...)
+	}
+	return []map[string]interface{}{
+		{
+			"inbound": append([]string(nil), inboundTags...),
+			"ip_cidr": []string{"127.0.0.0/8", "::1/128"},
+			"port":    selfPorts,
+			"action":  "reject",
+		},
+		{
+			"inbound":  append([]string(nil), inboundTags...),
+			"protocol": "stun",
+			"action":   "reject",
+		},
+		{
+			"inbound": append([]string(nil), inboundTags...),
+			"port":    append([]int(nil), webRTCSTUNBlockPorts...),
+			"action":  "reject",
+		},
+		{
+			"inbound": append([]string(nil), inboundTags...),
+			"port":    []int{853},
+			"action":  "reject",
+		},
+		{
+			"inbound": append([]string(nil), inboundTags...),
+			"domain":  append([]string(nil), domesticDoHBypassDomains...),
+			"action":  "reject",
+		},
+		{
+			"inbound": append([]string(nil), inboundTags...),
+			"ip_cidr": append([]string(nil), domesticDoHBypassIPCIDRs...),
+			"port":    []int{443, 853},
+			"action":  "reject",
+		},
+	}
 }
 
 func buildRouteRules(settings Settings, nodes []Node, includeRemoteRuleSets bool) []map[string]interface{} {
@@ -3432,26 +3670,9 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 	}
 	rules = append(rules, buildLocalMetadataBlockRouteRule())
 	rules = append(rules, buildExternalProxyDirectRules(settings)...)
+	proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
 	if effectiveTun(settings) {
 		rules = append(rules, buildTunStabilityRouteRules()...)
-		rules = append(rules,
-			map[string]interface{}{
-				"inbound": []string{"tun-in"},
-				"port":    []int{853},
-				"action":  "reject",
-			},
-			map[string]interface{}{
-				"inbound": []string{"tun-in"},
-				"domain":  append([]string(nil), domesticDoHBypassDomains...),
-				"action":  "reject",
-			},
-			map[string]interface{}{
-				"inbound": []string{"tun-in"},
-				"ip_cidr": append([]string(nil), domesticDoHBypassIPCIDRs...),
-				"port":    []int{443},
-				"action":  "reject",
-			},
-		)
 		if !nodeSupportsIPv6(selected) {
 			rules = append(rules, map[string]interface{}{
 				"inbound":    []string{"tun-in"},
@@ -3468,6 +3689,7 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			})
 		}
 	}
+	rules = append(rules, buildUniversalAntiLeakRouteRules(settings, activeProxyInboundTags(settings, len(proxyMapNodes)))...)
 	if settings.AppProxy {
 		if appRules := appProxyRouteRules(settings); len(appRules) > 0 {
 			rules = append(rules, appRules...)
@@ -3481,7 +3703,6 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 		}
 	}
 	if settings.ProxyMap {
-		proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
 		for index := range proxyMapNodes {
 			rules = append(rules, map[string]interface{}{
 				"inbound":  []string{proxyMapInboundTag(index)},
@@ -3493,12 +3714,6 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 	rules = append(rules,
 		map[string]interface{}{"clash_mode": "global", "action": "route", "outbound": "proxy"},
 		map[string]interface{}{"clash_mode": "direct", "action": "route", "outbound": "direct"},
-		map[string]interface{}{
-			"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
-			"clash_mode":    "rule",
-			"action":        "route",
-			"outbound":      "proxy",
-		},
 	)
 	domains, ipCIDRs := parseDirectEntries(settings.DirectDomains)
 	if len(domains) > 0 {
@@ -3518,6 +3733,12 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			"outbound":   "direct",
 		})
 	}
+	rules = append(rules, map[string]interface{}{
+		"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
+		"clash_mode":    "rule",
+		"action":        "route",
+		"outbound":      "proxy",
+	})
 	if includeRemoteRuleSets {
 		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
 			rules = append(rules, map[string]interface{}{"rule_set": "loyalsoldier-proxy", "clash_mode": "rule", "action": "route", "outbound": "proxy"})
@@ -3534,7 +3755,7 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_keyword": []string{
 			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
-			"weixin", "wechat", "douyin", "bytedance", "zhihu", "netease",
+			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 	)
 	if settings.FakeDNS || effectiveTun(settings) {
@@ -3699,7 +3920,7 @@ func buildTunStabilityRouteRules() []map[string]interface{} {
 		{
 			"inbound": []string{"tun-in"},
 			"network": "udp",
-			"port":    []int{135, 137, 138, 139, 443, 1900, 3478, 3479, 5349, 5353, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309},
+			"port":    []int{135, 137, 138, 139, 443, 1900, 3478, 3479, 3480, 3481, 5349, 5353, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309},
 			"action":  "reject",
 		},
 		{
@@ -4085,7 +4306,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 
 	if settings.FakeDNS {
 		dnsRules = append(dnsRules, map[string]interface{}{
-			"query_type": []string{"HTTPS"},
+			"query_type": []string{"HTTPS", "SVCB"},
 			"action":     "reject",
 		})
 	}
@@ -4165,7 +4386,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
 		map[string]interface{}{"domain_keyword": []string{
 			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
-			"weixin", "wechat", "douyin", "bytedance", "zhihu", "netease",
+			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
 		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
 	)
 
@@ -4177,10 +4398,11 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		dnsRules = append(dnsRules, fakeIPRule)
 	}
 	return map[string]interface{}{
-		"servers":  servers,
-		"rules":    dnsRules,
-		"final":    dnsFinal,
-		"strategy": strategy,
+		"servers":           servers,
+		"rules":             dnsRules,
+		"final":             dnsFinal,
+		"strategy":          strategy,
+		"independent_cache": true,
 	}
 }
 
@@ -4620,7 +4842,7 @@ func verifyLocalProxyConnectivityURLs(port int, timeout time.Duration, probeURLs
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 			if err == nil {
-				req.Header.Set("User-Agent", "SanTian-Singbox/TUN-Check")
+				req.Header.Set("User-Agent", stealthBrowserUserAgent)
 				var resp *http.Response
 				resp, err = client.Do(req)
 				if resp != nil {
@@ -4805,7 +5027,7 @@ func applyOutboundStealthDefaults(outbound map[string]interface{}) map[string]in
 	}
 	typ := strings.ToLower(strings.TrimSpace(stringFromAny(outbound["type"])))
 	switch typ {
-	case "vless", "vmess", "trojan", "anytls":
+	case "vless", "vmess", "trojan", "anytls", "http":
 	default:
 		return outbound
 	}
@@ -5197,7 +5419,7 @@ func openHTTPDownload(rawURL, proxyURL string, timeout time.Duration) (*http.Res
 	if err != nil {
 		return nil, nil, err
 	}
-	req.Header.Set("User-Agent", "GoSingBox")
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client := &http.Client{

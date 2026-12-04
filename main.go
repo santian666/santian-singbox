@@ -4,6 +4,8 @@ import (
 	"embed"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v2"
@@ -17,6 +19,7 @@ var assets embed.FS
 
 const appTitle = "SanTian-Singbox"
 const quitExistingArg = "--quit-existing"
+const noAutoElevateArg = "--no-auto-elevate"
 const defaultWindowWidth = 1200
 const defaultWindowHeight = 800
 const minWindowWidth = 980
@@ -72,6 +75,24 @@ func main() {
 			}
 		} else {
 			locked = true
+		}
+		if locked && !isRunAsAdmin() && !hasArg(noAutoElevateArg) {
+			forwardArgs := make([]string, 0, len(os.Args))
+			forwardArgs = append(forwardArgs, noAutoElevateArg)
+			for _, arg := range os.Args[1:] {
+				if trimmed := strings.TrimSpace(arg); trimmed != "" {
+					forwardArgs = append(forwardArgs, trimmed)
+				}
+			}
+			releaseSingleInstanceLock()
+			if err := restartAsAdmin(strings.Join(forwardArgs, " ")); err == nil {
+				return
+			}
+			// 用户取消 UAC 或受限非管理员环境时，回退当前进程正常打开界面
+			reacquired, reacquireErr := acquireSingleInstanceLock()
+			if reacquireErr != nil || !reacquired {
+				return
+			}
 		}
 		if locked {
 			defer releaseSingleInstanceLock()
@@ -152,7 +173,13 @@ func quitExistingInstanceForAdminStart(timeout time.Duration) error {
 }
 
 func isWailsDevMode() bool {
-	return os.Getenv("devserver") != "" || os.Getenv("frontenddevserverurl") != ""
+	if os.Getenv("devserver") != "" || os.Getenv("frontenddevserverurl") != "" {
+		return true
+	}
+	if len(os.Args) > 0 && strings.Contains(strings.ToLower(filepath.Base(os.Args[0])), "wailsbindings") {
+		return true
+	}
+	return false
 }
 
 func hasArg(name string) bool {

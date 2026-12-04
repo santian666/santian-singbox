@@ -300,6 +300,7 @@ func resetWFPTestState(t *testing.T, backend wfpBackend, isAdmin bool) {
 
 	wfpKS.mu.Lock()
 	wfpKS.active = false
+	wfpKS.mode = wfpModeOff
 	wfpKS.engine = 0
 	wfpKS.sublayerKey = windows.GUID{}
 	wfpKS.corePath = ""
@@ -313,6 +314,7 @@ func resetWFPTestState(t *testing.T, backend wfpBackend, isAdmin bool) {
 	t.Cleanup(func() {
 		wfpKS.mu.Lock()
 		wfpKS.active = false
+		wfpKS.mode = wfpModeOff
 		wfpKS.engine = 0
 		wfpKS.sublayerKey = windows.GUID{}
 		wfpKS.corePath = ""
@@ -545,4 +547,115 @@ func TestWFPAppIntegrationAndNetshFallback(t *testing.T) {
 
 	// Clean up fallback state
 	_ = disableKillSwitch(tempRoot, nil)
+}
+
+func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
+	fake := &fakeWFPBackend{}
+	resetWFPTestState(t, fake, true)
+
+	corePath := `C:\SanTian\bin\sing-box.exe`
+	app := &App{
+		root:    t.TempDir(),
+		manager: &SingBoxManager{corePath: corePath},
+	}
+
+	// Mode 1: System Proxy mode MUST enable wfpModeSystemProxyGuard (blocks STUN/QUIC/DoT 853, does NOT block DNS 53 or catch-all).
+	fake.filters = nil
+	if !app.syncAlwaysOnWFPKillSwitch(Settings{SystemProxy: true, Tun: false}) {
+		t.Fatal("expected syncAlwaysOnWFPKillSwitch to enable wfpModeSystemProxyGuard for SystemProxy")
+	}
+	if currentWFPProtectionMode() != wfpModeSystemProxyGuard {
+		t.Fatalf("expected mode wfpModeSystemProxyGuard, got %v", currentWFPProtectionMode())
+	}
+	var sysDNS53, sysDoT853, sysQUIC443, sysSTUN int
+	var sysCatchAll, sysTunPermit bool
+	for _, flt := range fake.filters {
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Non-TUN DNS ") {
+			sysDNS53++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Encrypted DNS ") {
+			sysDoT853++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Direct QUIC ") {
+			sysQUIC443++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block WebRTC STUN ") {
+			sysSTUN++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block All Outbound ") {
+			sysCatchAll = true
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Permit TUN Local ") {
+			sysTunPermit = true
+		}
+	}
+	if sysDNS53 != 0 || sysCatchAll || sysTunPermit {
+		t.Fatalf("SystemProxy WFP must NOT block system port 53 or catch-all: dns53=%d catchAll=%v tunPermit=%v", sysDNS53, sysCatchAll, sysTunPermit)
+	}
+	if sysDoT853 != 4 || sysQUIC443 != 2 || sysSTUN != len(wfpWebRTCSTUNPorts)*4 {
+		t.Fatalf("SystemProxy WFP missing leak blocks: dot853=%d quic443=%d stun=%d", sysDoT853, sysQUIC443, sysSTUN)
+	}
+
+	// Mode 2: TUN with CircuitBreaker=false MUST atomically switch to wfpModeTunLeakGuard (blocks non-TUN DNS 53/853 + STUN + QUIC, no catch-all).
+	fake.filters = nil
+	if !app.syncAlwaysOnWFPKillSwitch(Settings{Tun: true, CircuitBreaker: false}) {
+		t.Fatal("expected syncAlwaysOnWFPKillSwitch to enable wfpModeTunLeakGuard even when CircuitBreaker=false")
+	}
+	if currentWFPProtectionMode() != wfpModeTunLeakGuard {
+		t.Fatalf("expected mode wfpModeTunLeakGuard, got %v", currentWFPProtectionMode())
+	}
+	if fake.openCalls != 2 || fake.closeCalls != 1 {
+		t.Fatalf("expected atomic session replacement (open=2, close=1), got open=%d close=%d", fake.openCalls, fake.closeCalls)
+	}
+	var tunGuardDNS53, tunGuardDoT853, tunGuardSTUN int
+	var tunGuardCatchAll, tunGuardPermitV4, tunGuardPermitV6 bool
+	for _, flt := range fake.filters {
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Non-TUN DNS ") {
+			tunGuardDNS53++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Encrypted DNS ") {
+			tunGuardDoT853++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block WebRTC STUN ") {
+			tunGuardSTUN++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block All Outbound ") {
+			tunGuardCatchAll = true
+		}
+		if flt.name == "SanTian WFP Permit TUN Local V4" {
+			tunGuardPermitV4 = true
+		}
+		if flt.name == "SanTian WFP Permit TUN Local V6" {
+			tunGuardPermitV6 = true
+		}
+	}
+	if tunGuardDNS53 != 4 || tunGuardDoT853 != 4 || tunGuardSTUN != len(wfpWebRTCSTUNPorts)*4 || !tunGuardPermitV4 || !tunGuardPermitV6 {
+		t.Fatalf("TUN LeakGuard missing required rules: dns53=%d dot853=%d stun=%d tunV4=%v tunV6=%v", tunGuardDNS53, tunGuardDoT853, tunGuardSTUN, tunGuardPermitV4, tunGuardPermitV6)
+	}
+	if tunGuardCatchAll {
+		t.Fatal("TUN LeakGuard (CircuitBreaker=false) must NOT install catch-all internet block")
+	}
+
+	// Mode 3: TUN with CircuitBreaker=true upgrades to wfpModeTunFull.
+	fake.filters = nil
+	if !app.syncAlwaysOnWFPKillSwitch(Settings{Tun: true, CircuitBreaker: true}) {
+		t.Fatal("expected syncAlwaysOnWFPKillSwitch to enable wfpModeTunFull")
+	}
+	if currentWFPProtectionMode() != wfpModeTunFull {
+		t.Fatalf("expected mode wfpModeTunFull, got %v", currentWFPProtectionMode())
+	}
+	hasCatchAll := false
+	for _, flt := range fake.filters {
+		if flt.name == "SanTian WFP Block All Outbound V4" {
+			hasCatchAll = true
+		}
+	}
+	if !hasCatchAll {
+		t.Fatal("expected wfpModeTunFull to install catch-all outbound block")
+	}
+
+	// Turning all entrances off releases WFP session cleanly.
+	if app.syncAlwaysOnWFPKillSwitch(Settings{}) || isWFPKillSwitchActive() || currentWFPProtectionMode() != wfpModeOff {
+		t.Fatal("expected WFP session disabled when all proxy entrances are off")
+	}
 }

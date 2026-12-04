@@ -106,6 +106,9 @@ func (s *Store) load() error {
 		s.state.Settings.MixedPort = 20808
 	}
 	s.state.Settings.AutoStart = false
+	if !settingsKeyExists(data, "circuitBreaker") {
+		s.state.Settings.CircuitBreaker = true
+	}
 	if !settingsKeyExists(data, "faultPopupOnHidden") {
 		s.state.Settings.FaultPopupOnHidden = true
 	}
