@@ -311,6 +311,7 @@ export namespace main {
 	    }
 	}
 	export class LogMessage {
+	    seq?: number;
 	    time: string;
 	    level: string;
 	    text: string;
@@ -321,6 +322,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.seq = source["seq"];
 	        this.time = source["time"];
 	        this.level = source["level"];
 	        this.text = source["text"];

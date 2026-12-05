@@ -1440,7 +1440,7 @@ var ia = ln((an, sn) => {
       logQuery: "",
       logLevel: "all",
       logAutoScroll: !0,
-      clearedLogIndex: 0,
+      clearedLogSeq: 0,
       testerTab: "batch",
       mtrRunning: !1,
       mtrOutput: [],
@@ -1808,6 +1808,7 @@ var ia = ln((an, sn) => {
         <select id="logLevel" class="filter-select">
           <option value="all">日志级别</option>
           <option value="INFO">信息</option>
+          <option value="WARN">警告</option>
           <option value="ERROR">错误</option>
         </select>
       </section>
@@ -2368,8 +2369,7 @@ var ia = ln((an, sn) => {
     ((e = e || {}),
       Array.isArray(e.logs) &&
         e.logs.length > logStateLimit &&
-        ((e = { ...e, logs: e.logs.slice(-logStateLimit) }),
-        (s.clearedLogIndex = Math.min(s.clearedLogIndex, e.logs.length))));
+        (e = { ...e, logs: e.logs.slice(-logStateLimit) }));
     const t = !Rt();
     ((s.rulePresets = e.rulePresets || s.rulePresets || []),
       t
@@ -2515,6 +2515,45 @@ var ia = ln((an, sn) => {
     const i = t ? e.configMode : { ...(e.configMode || {}), mode: s.settings.mode };
     Zn({ ...e, settings: s.settings }, i);
   }
+  function mergeLogsBySeq(...lists) {
+    const seenSeq = new Set();
+    const merged = [];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item) continue;
+        const seq = Number(item.seq || 0);
+        if (seq > 0) {
+          if (seenSeq.has(seq)) continue;
+          seenSeq.add(seq);
+        }
+        merged.push(item);
+      }
+    }
+    merged.sort((a, b) => {
+      const sa = Number(a.seq || 0);
+      const sb = Number(b.seq || 0);
+      if (sa > 0 && sb > 0) return sa - sb;
+      return 0;
+    });
+    return merged.slice(-800);
+  }
+  function currentCombinedLogs(fallback = []) {
+    const streamed = typeof window.__sanTianGetRecentLogs === "function" ? window.__sanTianGetRecentLogs() : [];
+    return mergeLogsBySeq(s.fullLogs, streamed, fallback);
+  }
+  function filterClearedLogs(list) {
+    const minSeq = Number(s.clearedLogSeq || 0);
+    if (minSeq <= 0) return Array.isArray(list) ? list : [];
+    return (Array.isArray(list) ? list : []).filter((item) => {
+      const seq = Number(item?.seq || 0);
+      return seq > 0 && seq > minSeq;
+    });
+  }
+  function isErrorLikeLog(item) {
+    if (!item) return !1;
+    return item.level === "ERROR" || /\b(?:ERROR|FATAL)\b/.test(String(item.text || ""));
+  }
   function refreshVisibleStatePanels(e = {}) {
     const t = e.nodes || [],
       n = e.groups || [],
@@ -2526,7 +2565,7 @@ var ia = ln((an, sn) => {
         ? It(t)
         : s.page === "connections"
           ? Be(s.hasActiveConnectionsSnapshot ? s.activeConnections : a)
-          : s.page === "logs" && loadFullLogs(),
+          : s.page === "logs" && (Se(currentCombinedLogs(a)), loadFullLogs()),
       Xn(a));
   }
   function Rt() {
@@ -2537,13 +2576,21 @@ var ia = ln((an, sn) => {
     s.fullLogsLoading = !0;
     try {
       const e = await LogsApi();
-      ((s.fullLogs = Array.isArray(e) ? e : []), Se(s.fullLogs));
+      s.fullLogs = mergeLogsBySeq(Array.isArray(e) ? e : [], typeof window.__sanTianGetRecentLogs === "function" ? window.__sanTianGetRecentLogs() : []);
+      if (s.page === "logs") Se(s.fullLogs);
     } catch (e) {
       P("读取完整日志失败：" + J(e));
     } finally {
       s.fullLogsLoading = !1;
     }
   }
+  window.addEventListener("santian-logs-updated", (ev) => {
+    const incoming = Array.isArray(ev?.detail) ? ev.detail : [];
+    s.fullLogs = mergeLogsBySeq(s.fullLogs, incoming);
+    if (s.page === "logs") {
+      Se(s.fullLogs);
+    }
+  });
   function _n(e) {
     const t = c("ruleSource"),
       n = t.value;
@@ -3662,9 +3709,9 @@ var ia = ln((an, sn) => {
   function Se(e) {
     const t = c("logItems");
     if (!t) return;
-    const n = e.slice(s.clearedLogIndex),
+    const n = filterClearedLogs(currentCombinedLogs(e)),
       a = n.filter((i) => Bt(i)),
-      r = n.filter((i) => i.level === "ERROR").length;
+      r = n.filter((i) => isErrorLikeLog(i)).length;
     if (
       ((c("logTotalBadge").textContent = `${n.length} 条记录`),
       (c("logErrorBadge").textContent = `错误: ${r}`),
@@ -3672,14 +3719,15 @@ var ia = ln((an, sn) => {
     ) {
       ((t.onscroll = null),
         (t.className = "log-items empty"),
-        (t.textContent = n.length ? "没有匹配的连接" : "暂无连接"),
+        (t.textContent = n.length ? `当前筛选条件下没有匹配的日志（共 ${n.length} 条记录）` : "暂无日志"),
         (t.scrollTop = 0));
       return;
     }
     const i = (o) => {
-      const u = o.level === "ERROR" ? "level error" : "level info";
+      const isErr = isErrorLikeLog(o);
+      const u = isErr ? "level error" : "level info";
       return `
-        <div class="${o.level === "ERROR" ? "log-row error" : "log-row"}">
+        <div class="${isErr ? "log-row error" : "log-row"}">
           <time>${m(o.time)}</time>
           <span class="${u}">[${m(o.level || "INFO")}]</span>
           <code>${m(o.text)}</code>
@@ -3700,7 +3748,7 @@ var ia = ln((an, sn) => {
   function Xn(e) {
     const t = c("logPreviewItems");
     if (!t || t.dataset.streamManaged === "1") return;
-    const a = e.slice(s.clearedLogIndex).slice(-8);
+    const a = filterClearedLogs(currentCombinedLogs(e)).slice(-8);
     if (!a.length) {
       ((t.className = "log-preview-items empty"), (t.textContent = "暂无日志"));
       return;
@@ -3709,7 +3757,7 @@ var ia = ln((an, sn) => {
       (t.innerHTML = a
         .map(
           (r) => `
-      <div class="log-preview-line ${r.level === "ERROR" ? "error" : ""}">
+      <div class="log-preview-line ${isErrorLikeLog(r) ? "error" : ""}">
         <span>[${m(r.level || "INFO")}]</span>
         <code>${m(r.text)}</code>
       </div>
@@ -3817,7 +3865,13 @@ var ia = ln((an, sn) => {
   }
   function Bt(e) {
     const t = s.logQuery.trim().toLowerCase();
-    return s.logLevel !== "all" && e.level !== s.logLevel
+    const levelMatch =
+      s.logLevel === "all"
+        ? !0
+        : s.logLevel === "ERROR"
+          ? isErrorLikeLog(e)
+          : e.level === s.logLevel;
+    return !levelMatch
       ? !1
       : t
         ? `${e.time} ${e.level} ${e.text}`.toLowerCase().includes(t)
@@ -3825,9 +3879,8 @@ var ia = ln((an, sn) => {
   }
   function yt() {
     var e;
-    const t = s.fullLogs || ((e = s.lastState) == null ? void 0 : e.logs) || [];
+    const t = filterClearedLogs(currentCombinedLogs(((e = s.lastState) == null ? void 0 : e.logs) || []));
     return t
-      .slice(s.clearedLogIndex)
       .filter((n) => Bt(n))
       .map((n) => `${n.time} [${n.level}] ${n.text}`).join(`
 `);
@@ -6337,8 +6390,18 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         ((s.logAutoScroll = e.target.checked), s.fullLogs ? Se(s.fullLogs) : loadFullLogs());
       }),
       c("clearLogView").addEventListener("click", () => {
-        const e = s.fullLogs || (s.lastState || {}).logs || [];
-        ((s.clearedLogIndex = e.length), Se(e), P("\u5F53\u524D\u65E5\u5FD7\u89C6\u56FE\u5DF2\u6E05\u7A7A"));
+        const all = currentCombinedLogs((s.lastState || {}).logs || []);
+        let maxSeq = Number(s.clearedLogSeq || 0);
+        for (const item of all) {
+          const seq = Number(item?.seq || 0);
+          if (seq > maxSeq) maxSeq = seq;
+        }
+        s.clearedLogSeq = maxSeq;
+        if (typeof window.__sanTianSetClearedLogSeq === "function") {
+          window.__sanTianSetClearedLogSeq(maxSeq);
+        }
+        Se(all);
+        P("\u5F53\u524D\u65E5\u5FD7\u89C6\u56FE\u5DF2\u6E05\u7A7A");
       }),
       c("copyLogs").addEventListener("click", () =>
         H("copyLogs", "正在复制日志", async () => {

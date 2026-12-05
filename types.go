@@ -144,6 +144,7 @@ type RuleUpdateResult struct {
 }
 
 type LogMessage struct {
+	Seq   uint64 `json:"seq,omitempty"`
 	Time  string `json:"time"`
 	Level string `json:"level"`
 	Text  string `json:"text"`

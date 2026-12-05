@@ -74,3 +74,24 @@ func TestLoggerRotatesWhileRunning(t *testing.T) {
 		t.Fatalf("轮转后当前日志缺少最新内容：%q", string(data))
 	}
 }
+
+func TestLoggerRetainsLogsBeyondFiveMinutesAndAssignsMonotonicSeq(t *testing.T) {
+	logger := NewLogger(filepath.Join(t.TempDir(), "app.log"))
+	defer logger.Close()
+
+	logger.Info("早先日志")
+	logger.mu.Lock()
+	if len(logger.created) > 0 {
+		logger.created[0] = time.Now().Add(-20 * time.Minute)
+	}
+	logger.mu.Unlock()
+	logger.Error("最新错误日志")
+
+	logs := logger.Logs()
+	if len(logs) != 2 {
+		t.Fatalf("超过 5 分钟的内存日志不应被自动清空（导致主页预览有日志而日志查看页为 0 条）：got %d want 2", len(logs))
+	}
+	if logs[0].Seq == 0 || logs[1].Seq <= logs[0].Seq {
+		t.Fatalf("日志 Seq 必须单调递增：%+v", logs)
+	}
+}

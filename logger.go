@@ -31,7 +31,7 @@ func redactSensitiveLogText(text string) string {
 
 const (
 	logBufferLimit = 800
-	logKeepFor     = 5 * time.Minute
+	logKeepFor     = 0
 )
 
 type Logger struct {
@@ -44,15 +44,19 @@ type Logger struct {
 	fileBytes int64
 	maxBytes  int64
 	lastSync  time.Time
+	nextSeq   uint64
 	buffer    []LogMessage
 	created   []time.Time
 	listener  func(LogMessage)
 }
 
+var persistedLogLineRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\s+\[([A-Z]+)\]\s+(.*)$`)
+
 func NewLogger(path string) *Logger {
 	_ = os.MkdirAll(filepath.Dir(path), 0700)
 	logger := &Logger{path: path, transient: isTempLogPath(path)}
 	if !logger.transient {
+		logger.preloadRecentFromDisk(200)
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
 			return logger
@@ -64,6 +68,48 @@ func NewLogger(path string) *Logger {
 		}
 	}
 	return logger
+}
+
+func (l *Logger) preloadRecentFromDisk(maxLines int) {
+	if maxLines <= 0 || strings.TrimSpace(l.path) == "" {
+		return
+	}
+	f, err := os.Open(l.path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if info, sErr := f.Stat(); sErr == nil && info.Size() > 256*1024 {
+		_, _ = f.Seek(info.Size()-256*1024, 0)
+	}
+	var parsed []LogMessage
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		m := persistedLogLineRE.FindStringSubmatch(line)
+		if len(m) != 4 {
+			continue
+		}
+		parsed = append(parsed, LogMessage{
+			Time:  m[1],
+			Level: m[2],
+			Text:  redactSensitiveLogText(stripANSI(m[3])),
+		})
+	}
+	if len(parsed) == 0 {
+		return
+	}
+	if len(parsed) > maxLines {
+		parsed = parsed[len(parsed)-maxLines:]
+	}
+	now := time.Now()
+	for _, item := range parsed {
+		l.nextSeq++
+		item.Seq = l.nextSeq
+		l.buffer = append(l.buffer, item)
+		l.created = append(l.created, now)
+	}
 }
 
 func isTempLogPath(path string) bool {
@@ -117,6 +163,8 @@ func (l *Logger) add(level, format string, args ...interface{}) {
 		Text:  text,
 	}
 	l.mu.Lock()
+	l.nextSeq++
+	msg.Seq = l.nextSeq
 	l.buffer = append(l.buffer, msg)
 	l.created = append(l.created, now)
 	l.trimLocked(now)
