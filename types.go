@@ -101,6 +101,7 @@ type NodeBackupFile struct {
 
 type RuntimeState struct {
 	Running             bool         `json:"running"`
+	StartupPending      bool         `json:"startupPending,omitempty"`
 	AppVersion          string       `json:"appVersion"`
 	AppLatestVersion    string       `json:"appLatestVersion,omitempty"`
 	AppUpdateAvailable  bool         `json:"appUpdateAvailable,omitempty"`

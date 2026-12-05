@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -52,11 +53,16 @@ func waitParentPIDFromArgs() {
 			return
 		}
 		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
-		if err != nil {
+		if err == nil {
+			_, _ = windows.WaitForSingleObject(handle, 45*1000)
+			_ = windows.CloseHandle(handle)
 			return
 		}
-		_, _ = windows.WaitForSingleObject(handle, 45*1000)
-		_ = windows.CloseHandle(handle)
+		// 若因跨权限或安全软件拦截导致 OpenProcess 失败，轮询等待旧进程退出，防止新旧实例并发争抢内核与配置
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) && isWindowsProcessRunning(pid) {
+			time.Sleep(100 * time.Millisecond)
+		}
 		return
 	}
 }

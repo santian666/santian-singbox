@@ -289,27 +289,85 @@ func (a *App) restoreStartupState() {
 	if a.store == nil || a.manager == nil {
 		return
 	}
+	hotSnap, hasHotSnap := consumeHotUpdateRestoreSnapshot(a.root)
 	state := a.store.Snapshot()
+	if a.autoStartOnLaunch && hasHotSnap && hotSnap != nil && hotSnap.WasRunning {
+		updated := state.Settings
+		needSave := false
+		if hotSnap.Mode == "rule" || hotSnap.Mode == "global" {
+			if updated.Mode != hotSnap.Mode {
+				updated.Mode = hotSnap.Mode
+				needSave = true
+			}
+		}
+		if updated.SystemProxy != hotSnap.SystemProxy ||
+			updated.Tun != hotSnap.Tun ||
+			updated.ProxyMap != hotSnap.ProxyMap ||
+			updated.ProxyMapDetour != hotSnap.ProxyMapDetour ||
+			updated.AppProxy != hotSnap.AppProxy {
+			updated.SystemProxy = hotSnap.SystemProxy
+			updated.Tun = hotSnap.Tun
+			updated.ProxyMap = hotSnap.ProxyMap
+			updated.ProxyMapDetour = hotSnap.ProxyMapDetour
+			updated.AppProxy = hotSnap.AppProxy
+			if len(updated.AppProxyTargets) == 0 && len(hotSnap.AppProxyTargets) > 0 {
+				updated.AppProxyTargets = hotSnap.AppProxyTargets
+			}
+			needSave = true
+		}
+		normalizeSettings(&updated)
+		if needSave {
+			if err := a.store.UpdateSettings(updated); err == nil {
+				state = a.store.Snapshot()
+			}
+		}
+		if hotSnap.SelectedID != "" && state.SelectedID != hotSnap.SelectedID {
+			if _, ok := findSelectedNode(state.Nodes, hotSnap.SelectedID); ok {
+				if err := a.store.SelectNode(hotSnap.SelectedID); err == nil {
+					state = a.store.Snapshot()
+				}
+			}
+		}
+	}
 	settings := state.Settings
 	normalizeSettings(&settings)
 	wasEnabled := shouldRunProxy(settings)
 	cleanupTun := shouldCleanupTunBeforeStartupRestore(a.autoStartOnLaunch, wasEnabled, settings, a.tunHandoffOnLaunch)
 	a.cleanupStartupResiduals(settings, true, cleanupTun)
 	if a.autoStartOnLaunch && wasEnabled {
-		a.proxyOpMu.Lock()
-		err := a.startLocked()
-		a.proxyOpMu.Unlock()
-		if err != nil {
-			a.logger.Error("管理员重启后自动开启代理失败：%v", err)
-			a.cleanupStartupResiduals(settings, true, true)
-			if disableErr := a.disableStoredProxyEntrances("启动自检"); disableErr != nil {
-				a.logger.Error("启动失败后关闭代理入口状态失败：%v", disableErr)
+		var err error
+		const maxRestoreAttempts = 3
+		for attempt := 1; attempt <= maxRestoreAttempts; attempt++ {
+			a.proxyOpMu.Lock()
+			err = a.startLocked()
+			a.proxyOpMu.Unlock()
+			if err == nil {
+				break
 			}
+			if attempt < maxRestoreAttempts {
+				a.logger.Warn("重启后第 %d/%d 次恢复代理未就绪（%v），正在清理残留端口与虚拟网卡后自动重试...", attempt, maxRestoreAttempts, err)
+				a.cleanupStartupResiduals(settings, true, true)
+				time.Sleep(900 * time.Millisecond)
+			}
+		}
+		if err != nil {
+			a.logger.Error("管理员重启后自动开启代理失败（已保留原代理模式开关供一键重试）：%v", err)
 			a.emitState()
 			return
 		}
+		if runtime.GOOS == "windows" {
+			latest := a.store.Snapshot().Settings
+			normalizeSettings(&latest)
+			if latest.SystemProxy {
+				time.Sleep(150 * time.Millisecond)
+				if issue, checkErr := systemProxyConfigurationIssueForPort(latest.MixedPort); checkErr == nil && issue != "" {
+					_ = EnableSystemProxy(latest.MixedPort)
+				}
+			}
+		}
 		a.logger.Info("管理员重启后已自动开启代理入口")
 		a.emitState()
+		time.AfterFunc(800*time.Millisecond, a.emitState)
 		return
 	}
 	if err := a.disableStoredProxyEntrances("启动自检"); err != nil {
@@ -326,6 +384,16 @@ func (a *App) markStartupReady() {
 	a.healthMu.Lock()
 	a.startupReady = true
 	a.healthMu.Unlock()
+}
+
+func (a *App) isStartupRestorePending() bool {
+	if a == nil || !a.autoStartOnLaunch {
+		return false
+	}
+	a.healthMu.Lock()
+	ready := a.startupReady
+	a.healthMu.Unlock()
+	return !ready
 }
 
 func shouldCleanupTunBeforeStartupRestore(autoStartOnLaunch bool, wasEnabled bool, settings Settings, tunHandoff bool) bool {
@@ -696,6 +764,7 @@ func (a *App) State() (result RuntimeState) {
 	exitIP, exitCountry, exitMismatch := a.currentExitInfo()
 	return RuntimeState{
 		Running:              a.manager != nil && a.manager.Running(),
+		StartupPending:       a.isStartupRestorePending(),
 		AppVersion:           AppVersion,
 		AppLatestVersion:     appLatestVersion,
 		AppUpdateAvailable:   appUpdateAvailable,

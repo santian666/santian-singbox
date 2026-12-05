@@ -698,6 +698,71 @@ func performAtomicInPlaceUpdate(appRoot, extractedAppDir, exePath string) error 
 	return nil
 }
 
+type hotUpdateRestoreSnapshot struct {
+	SelectedID      string          `json:"selectedId,omitempty"`
+	Mode            string          `json:"mode"`
+	SystemProxy     bool            `json:"systemProxy"`
+	Tun             bool            `json:"tun"`
+	ProxyMap        bool            `json:"proxyMap"`
+	ProxyMapDetour  bool            `json:"proxyMapDetour"`
+	AppProxy        bool            `json:"appProxy"`
+	AppProxyTargets []AppProxyTarget `json:"appProxyTargets,omitempty"`
+	WasRunning      bool            `json:"wasRunning"`
+	SavedAtUnix     int64           `json:"savedAtUnix"`
+}
+
+func hotUpdateRestoreSnapshotPath(appRoot string) string {
+	return filepath.Join(appRoot, "data", "gui", "update-restore.json")
+}
+
+func writeHotUpdateRestoreSnapshot(appRoot string, state PersistState, wasRunning bool) {
+	if strings.TrimSpace(appRoot) == "" {
+		return
+	}
+	s := state.Settings
+	normalizeSettings(&s)
+	snap := hotUpdateRestoreSnapshot{
+		SelectedID:      state.SelectedID,
+		Mode:            s.Mode,
+		SystemProxy:     s.SystemProxy,
+		Tun:             s.Tun,
+		ProxyMap:        s.ProxyMap,
+		ProxyMapDetour:  s.ProxyMapDetour,
+		AppProxy:        s.AppProxy,
+		AppProxyTargets: s.AppProxyTargets,
+		WasRunning:      wasRunning || shouldRunProxy(s),
+		SavedAtUnix:     time.Now().Unix(),
+	}
+	raw, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return
+	}
+	dst := hotUpdateRestoreSnapshotPath(appRoot)
+	_ = os.MkdirAll(filepath.Dir(dst), 0700)
+	_ = atomicWriteFile(dst, raw, 0600)
+}
+
+func consumeHotUpdateRestoreSnapshot(appRoot string) (*hotUpdateRestoreSnapshot, bool) {
+	if strings.TrimSpace(appRoot) == "" {
+		return nil, false
+	}
+	p := hotUpdateRestoreSnapshotPath(appRoot)
+	raw, err := os.ReadFile(p)
+	_ = os.Remove(p)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	var snap hotUpdateRestoreSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, false
+	}
+	// 仅信任 10 分钟内写入的热更新快照，防止陈旧文件干扰普通启动
+	if snap.SavedAtUnix > 0 && time.Since(time.Unix(snap.SavedAtUnix, 0)) > 10*time.Minute {
+		return nil, false
+	}
+	return &snap, true
+}
+
 func launchNewAppProcess(exePath, appRoot string) error {
 	args := []string{adminRestartArg}
 	if !isRunAsAdmin() {
@@ -862,12 +927,24 @@ func (a *App) ApplyAppUpdate() (result *AppUpdateInfo, err error) {
 		a.logger.Info("开始执行原子级更新文件替换...")
 	}
 
-	// 1. 停止运行中工具与 sing-box 核心以释放 bin/ 目录下的二进制文件句柄（保留 state.dat 中已开启的代理入口，以便新版本 --admin-restart 自动恢复）
+	// 1. 锁定代理操作并记录更新前完整代理模式快照，防止并发自检/退出清理覆盖 state.dat
+	a.stopResumeHealthChecks()
 	a.stopRunningToolsForExit()
+	a.cancelBatchTestJob()
+	a.preemptBackgroundChecks()
+	opLocked := a.lockProxyOperation(6 * time.Second)
+	var preUpdateState PersistState
+	if a.store != nil {
+		preUpdateState = a.store.Snapshot()
+	}
 	wasRunning := a.manager != nil && a.manager.Running()
+	writeHotUpdateRestoreSnapshot(a.root, preUpdateState, wasRunning)
+	_ = markProxyWatchdogAdminHandoff(a.root, os.Getpid())
+	a.markAdminTunHandoffExit()
+
 	if wasRunning {
 		a.persistTraffic()
-		if a.store != nil && a.store.Snapshot().Settings.SystemProxy {
+		if a.store != nil && preUpdateState.Settings.SystemProxy {
 			_ = DisableSystemProxy()
 		}
 		_ = a.manager.StopWithoutSystemProxyCleanup()
@@ -878,32 +955,39 @@ func (a *App) ApplyAppUpdate() (result *AppUpdateInfo, err error) {
 
 	// 2. 进程内原子级替换文件（重命名旧程序，拷贝新程序）
 	if err := performAtomicInPlaceUpdate(a.root, extractedAppDir, exePath); err != nil {
+		_ = os.Remove(hotUpdateRestoreSnapshotPath(a.root))
+		_, _ = consumeProxyWatchdogAdminHandoff(a.root, os.Getpid())
+		a.quitMu.Lock()
+		a.preserveProxySettingsOnExit = false
+		a.quitMu.Unlock()
+		if opLocked {
+			a.proxyOpMu.Unlock()
+		}
 		if wasRunning {
 			_ = a.Start()
 		}
 		return nil, fmt.Errorf("原子更新失败：%w", err)
 	}
+	if opLocked {
+		a.proxyOpMu.Unlock()
+	}
 
-	// 3. 标记交接状态（避免旧进程退出或 watchdog 清空待恢复的代理设置），释放单实例锁并拉起新版本
-	_ = markProxyWatchdogAdminHandoff(a.root, os.Getpid())
-	a.markAdminTunHandoffExit()
+	// 3. 提前消费 shutdownOnce，彻底阻断旧进程退出时再次执行 cleanupAllProxyEffects 误杀新实例内核或覆盖 state.dat
 	a.markClosingAllowed()
+	a.shutdownOnce.Do(func() {})
+	a.stopTray()
+	if a.logger != nil {
+		a.logger.Info("新版本程序即将拉起，旧进程已完成交接并准备退出")
+		a.logger.Close()
+	}
 	releaseSingleInstanceLock()
 	if err := launchNewAppProcess(exePath, a.root); err != nil {
 		return nil, fmt.Errorf("启动新版本程序失败：%w", err)
 	}
 
-	if a.logger != nil {
-		a.logger.Info("新版本程序已成功拉起，旧进程即将安全退出")
-	}
-
-	// 4. 旧进程安全退出
+	// 4. 旧进程直接快速退出，把端口、TUN 与状态完整交给新进程恢复
 	go func() {
-		time.Sleep(200 * time.Millisecond)
-		if a.ctx != nil {
-			wailsRuntime.Quit(a.ctx)
-		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 		os.Exit(0)
 	}()
 

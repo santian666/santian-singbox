@@ -2347,8 +2347,8 @@ var ia = ln((an, sn) => {
     const button = document.getElementById(id);
     if (button) button.addEventListener("click", () => runNetworkTool(tool));
   });
-  async function Me() {
-    if (s.uiPaused || document.hidden) return;
+  async function Me(force = !1) {
+    if (!force && (s.uiPaused || document.hidden)) return;
     if (window.__sanTianStateLoading) {
       window.__sanTianStateQueued = !0;
       return;
@@ -2357,12 +2357,12 @@ var ia = ln((an, sn) => {
     try {
       s.lastStatePollAt = Date.now();
       const e = await wn();
-      s.uiPaused || Ge(e);
+      if (!s.uiPaused || force) Ge(e);
     } finally {
       ((window.__sanTianStateLoading = !1),
         !s.uiPaused &&
           window.__sanTianStateQueued &&
-          ((window.__sanTianStateQueued = !1), setTimeout(() => Me().catch(() => {}), 350)));
+          ((window.__sanTianStateQueued = !1), setTimeout(() => Me(force).catch(() => {}), 350)));
     }
   }
   function Ge(e) {
@@ -2386,10 +2386,11 @@ var ia = ln((an, sn) => {
     if (!s.selectingNodeId) s.committedSelectedId = e.selectedId || "";
     const effectiveSelectedId = s.selectingNodeId || e.selectedId || "";
     if (s.selectingNodeId && e.selectedId === s.selectingNodeId) s.selectingNodeId = "";
+    const startupPending = Boolean(e.startupPending && !n);
     const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
     const rb = c("runBadge");
     if (rb) {
-      let badgeText = n ? "\u8FD0\u884C\u4E2D" : "\u672A\u8FD0\u884C";
+      let badgeText = n ? "\u8FD0\u884C\u4E2D" : startupPending ? "正在恢复代理..." : "\u672A\u8FD0\u884C";
       if (hs === "local_offline") badgeText = leakLockActive ? "本机断网 · 防漏锁定" : "本机断网";
       else if (hs === "node_down") badgeText = leakLockActive ? "节点不可达 · 防漏锁定" : "节点不可达";
       else if (hs === "core_down") badgeText = leakLockActive ? "内核异常 · 防漏锁定" : "内核异常";
@@ -2402,7 +2403,10 @@ var ia = ln((an, sn) => {
       rb.classList.toggle("degraded", isDegraded);
       rb.classList.toggle("fault", isFault);
       rb.classList.toggle("circuit-breaker", cb);
-      rb.classList.toggle("working", W("settings"));
+      rb.classList.toggle("working", W("settings") || startupPending);
+    }
+    if (startupPending) {
+      queueStateRefresh(450);
     }
     const faultDlg = c("faultAlertDialog");
     if (faultDlg) {
@@ -2499,16 +2503,17 @@ var ia = ln((an, sn) => {
       (c("pickAppProxyFolder").disabled = r),
       (c("pickAppProxyApp").disabled = r),
       _t(),
-      (c("mixedPort").disabled = n),
-      (c("proxyMap").disabled = Rt()),
-      c("proxyMapDetour") && (c("proxyMapDetour").disabled = Rt()),
-      (c("proxyMapStartPort").disabled = n),
-      (c("proxyMapGroupToggle").disabled = Rt()),
-      (c("systemProxy").disabled = Rt()),
-      (c("tunProxy").disabled = Rt()),
+      (c("mixedPort").disabled = n || startupPending),
+      (c("proxyMap").disabled = Rt() || startupPending),
+      c("proxyMapDetour") && (c("proxyMapDetour").disabled = Rt() || startupPending),
+      (c("proxyMapStartPort").disabled = n || startupPending),
+      (c("proxyMapGroupToggle").disabled = Rt() || startupPending),
+      (c("systemProxy").disabled = Rt() || startupPending),
+      (c("tunProxy").disabled = Rt() || startupPending),
       (c("directDomains").disabled = ke(s.selectedMode) !== "rule"),
       document.querySelectorAll(".mode").forEach((o) => {
-        (o.classList.toggle("active", o.dataset.mode === s.selectedMode), (o.disabled = Rt() || (r && !W("settings"))));
+        (o.classList.toggle("active", o.dataset.mode === s.selectedMode),
+          (o.disabled = Rt() || startupPending || (r && !W("settings"))));
       }),
       te(),
       refreshVisibleStatePanels(e));
@@ -6533,9 +6538,9 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
     }
     s.page === "tester" && We();
   }
-  async function Ft() {
+  async function Ft(force = !1) {
     try {
-      await Me();
+      await Me(force);
     } catch (e) {
       if (!Fe()) {
         Ge({
@@ -6555,13 +6560,17 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
     }
   }
   function queueStateRefresh(e = 260) {
-    if (s.uiPaused || document.hidden) return;
+    if (s.uiPaused || document.hidden) {
+      window.__sanTianPendingHiddenRefresh = !0;
+      return;
+    }
     (clearTimeout(window.__sanTianStateRefreshTimer),
       (window.__sanTianStateRefreshTimer = setTimeout(() => Me().catch(() => {}), e)));
   }
   function jr() {
-    !Fe() ||
-      (Te("state-changed", () => queueStateRefresh()),
+    if (!Fe() || s.bridgeEventsBound) return !1;
+    s.bridgeEventsBound = !0;
+    (Te("state-changed", () => queueStateRefresh(120)),
       Te("system-suspend", handleSystemSuspend),
       Te("system-resume", handleSystemResume),
       Te("speed-progress", Hr),
@@ -6575,6 +6584,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
           P(`【自动切换】原节点断网，已自动切换至同分组最低延迟节点：${e.to}${e.delayMs ? ` (${e.delayMs}ms)` : ""}`),
           queueStateRefresh(50));
       }));
+    return !0;
   }
   function handleSystemSuspend() {
     ((s.uiPaused = !0),
@@ -7308,7 +7318,8 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   }
 
   function initAppUpdateUI() {
-    if (!Fe()) return;
+    if (!Fe() || s.appUpdateEventsBound) return;
+    s.appUpdateEventsBound = !0;
 
     Te("app-update-available", (info) => {
       if (!appUpdateDismissedThisSession && s.lastState && s.lastState.running && info && info.available) {
@@ -7357,16 +7368,43 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
     }, 3500);
   }
 
+  function bootstrapWailsBridge(retry = 0) {
+    if (!Fe()) {
+      if (retry === 0) Ft(!1);
+      if (retry < 120) {
+        setTimeout(() => bootstrapWailsBridge(retry + 1), 50);
+      }
+      return;
+    }
+    jr();
+    initAppUpdateUI();
+    Ft(!0);
+    // 启动初期多档位兜底复核，确保后台异步恢复代理完成后界面 100% 同步到最新运行状态
+    [600, 1600, 3200, 5500].forEach((delay) => {
+      setTimeout(() => {
+        if (!s.uiPaused) Me(!0).catch(() => {});
+      }, delay);
+    });
+  }
+
   Kr();
   initTheme();
   se();
   _e();
-  jr();
-  Ft();
-  initAppUpdateUI();
+  bootstrapWailsBridge();
   setInterval(scheduleStatePoll, 30000);
   document.addEventListener("visibilitychange", () => {
-    document.hidden ? ((s.uiPaused = !0), syncConnectionsPolling()) : ((s.uiPaused = !1), syncConnectionsPolling(), handleSystemResume());
+    if (document.hidden) {
+      ((s.uiPaused = !0), syncConnectionsPolling());
+    } else {
+      ((s.uiPaused = !1), syncConnectionsPolling());
+      if (window.__sanTianPendingHiddenRefresh) {
+        window.__sanTianPendingHiddenRefresh = !1;
+        Ft(!0);
+      } else {
+        handleSystemResume();
+      }
+    }
   });
 });
 export default ia();

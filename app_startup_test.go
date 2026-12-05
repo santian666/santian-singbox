@@ -125,3 +125,73 @@ func TestValidateSelectedNodeForSettings(t *testing.T) {
 		t.Fatal("已选择节点不存在时必须拒绝开启系统代理")
 	}
 }
+
+func TestHotUpdateRestoreSnapshotRecoversWipedProxySettingsAndPreservesOnFailedStart(t *testing.T) {
+	tmpRoot := t.TempDir()
+	logger := NewLogger(filepath.Join(tmpRoot, "app.log"))
+	defer logger.Close()
+
+	store, err := NewStore(filepath.Join(tmpRoot, "state.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := Node{
+		ID:      "n-hk",
+		Name:    "HK Node",
+		Type:    "socks",
+		Address: "127.0.0.1",
+		Port:    10080,
+		Outbound: map[string]interface{}{
+			"type":        "socks",
+			"server":      "127.0.0.1",
+			"server_port": 10080,
+		},
+	}
+	if err := store.ReplaceNodes([]Node{node}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate pre-update running state (Global + TUN on node n-hk), while state.dat had switches wiped.
+	preUpdate := store.Snapshot()
+	preUpdate.SelectedID = node.ID
+	preUpdate.Settings.Mode = "global"
+	preUpdate.Settings.Tun = true
+	preUpdate.Settings.SystemProxy = false
+	writeHotUpdateRestoreSnapshot(tmpRoot, preUpdate, true)
+
+	wiped := store.Snapshot().Settings
+	wiped.Mode = "rule"
+	wiped.Tun = false
+	wiped.SystemProxy = false
+	if err := store.UpdateSettings(wiped); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing sing-box binary forces startLocked() to fail, testing BOTH snapshot recovery AND no-wipe-on-failure.
+	app := &App{
+		root:              tmpRoot,
+		store:             store,
+		manager:           NewSingBoxManager(tmpRoot, filepath.Join(tmpRoot, "missing-sing-box.exe"), filepath.Join(tmpRoot, "cfg.json"), filepath.Join(tmpRoot, "cache.db"), logger),
+		logger:            logger,
+		autoStartOnLaunch: true,
+	}
+	if !app.isStartupRestorePending() {
+		t.Fatal("expected isStartupRestorePending() == true before restoreStartupState completes")
+	}
+	app.restoreStartupState()
+	if app.isStartupRestorePending() {
+		t.Fatal("expected isStartupRestorePending() == false after restoreStartupState completes")
+	}
+
+	after := store.Snapshot()
+	if after.SelectedID != node.ID {
+		t.Fatalf("expected SelectedID %q restored from hot-update snapshot, got %q", node.ID, after.SelectedID)
+	}
+	if after.Settings.Mode != "global" || !after.Settings.Tun || after.Settings.SystemProxy {
+		t.Fatalf("expected Mode=global Tun=true preserved after restoreStartupState, got mode=%s tun=%v sys=%v",
+			after.Settings.Mode, after.Settings.Tun, after.Settings.SystemProxy)
+	}
+	if _, stillExists := consumeHotUpdateRestoreSnapshot(tmpRoot); stillExists {
+		t.Fatal("expected update-restore.json snapshot to be consumed once")
+	}
+}

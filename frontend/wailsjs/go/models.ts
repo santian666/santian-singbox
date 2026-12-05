@@ -610,6 +610,7 @@ export namespace main {
 	}
 	export class RuntimeState {
 	    running: boolean;
+	    startupPending?: boolean;
 	    appVersion: string;
 	    appLatestVersion?: string;
 	    appUpdateAvailable?: boolean;
@@ -646,6 +647,7 @@ export namespace main {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.running = source["running"];
+	        this.startupPending = source["startupPending"];
 	        this.appVersion = source["appVersion"];
 	        this.appLatestVersion = source["appLatestVersion"];
 	        this.appUpdateAvailable = source["appUpdateAvailable"];
