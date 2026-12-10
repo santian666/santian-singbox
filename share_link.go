@@ -270,6 +270,8 @@ func shareTUIC(node Node, outbound map[string]interface{}) (string, error) {
 	addShareTLSQuery(q, shareMap(outbound["tls"]), false)
 	addShareNetwork(q, outbound)
 	addShareValue(q, "congestion_control", stringFromAny(outbound["congestion_control"]))
+	addShareValue(q, "udp_relay_mode", stringFromAny(outbound["udp_relay_mode"]))
+	addShareBool(q, "zero_rtt_handshake", boolFromAny(outbound["zero_rtt_handshake"]))
 	return "tuic://" + url.UserPassword(uuid, password).String() + "@" + shareHostPort(server, port) + shareQuery(q) + shareFragment(node.Name), nil
 }
 
@@ -478,7 +480,7 @@ func shareTransportType(transport map[string]interface{}) string {
 
 func shareTransportHost(transport map[string]interface{}) string {
 	headers := shareMap(transport["headers"])
-	return firstNonEmpty(stringFromAny(headers["Host"]), stringFromAny(headers["host"]))
+	return firstNonEmpty(stringFromAny(headers["Host"]), stringFromAny(headers["host"]), shareStringList(transport["host"]))
 }
 
 func tlsEnabled(tls map[string]interface{}) bool {

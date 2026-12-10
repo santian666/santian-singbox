@@ -5188,6 +5188,71 @@ func nodeSupportsIPv6(node Node) bool {
 	return false
 }
 
+func normalizeHysteria2ServerPortsForSingBox(raw interface{}) []string {
+	items := stringListFromAny(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	normalized := make([]string, 0, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		sep := ""
+		if strings.Contains(item, ":") {
+			sep = ":"
+		} else if strings.Contains(item, "-") {
+			sep = "-"
+		}
+		if sep == "" {
+			p, err := strconv.Atoi(item)
+			if err != nil || p < 1 || p > 65535 {
+				continue
+			}
+			normalized = append(normalized, fmt.Sprintf("%d:%d", p, p))
+			continue
+		}
+		parts := strings.SplitN(item, sep, 2)
+		if len(parts) != 2 {
+			continue
+		}
+		start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil || start < 1 || end < 1 || start > 65535 || end > 65535 || start > end {
+			continue
+		}
+		normalized = append(normalized, fmt.Sprintf("%d:%d", start, end))
+	}
+	return normalized
+}
+
+func applyDefaultTransportALPN(typ string, outbound map[string]interface{}, tls map[string]interface{}, realityEnabled bool) {
+	if realityEnabled || len(stringListFromAny(tls["alpn"])) > 0 {
+		return
+	}
+	if typ == "tuic" || typ == "hysteria2" {
+		tls["alpn"] = []string{"h3"}
+		return
+	}
+	utlsMap, _ := tls["utls"].(map[string]interface{})
+	if utlsMap == nil || !boolFromAny(utlsMap["enabled"]) {
+		return
+	}
+	transport, _ := outbound["transport"].(map[string]interface{})
+	if transport == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(stringFromAny(transport["type"]))) {
+	case "ws", "websocket", "httpupgrade":
+		// WebSocket / HTTPUpgrade 依赖 HTTP/1.1 Upgrade；若启用 uTLS（如 chrome）而未锁定 ALPN，
+		// 服务端协商出 h2 会直接导致握手 EOF 或被远端重置。
+		tls["alpn"] = []string{"http/1.1"}
+	case "grpc":
+		tls["alpn"] = []string{"h2"}
+	}
+}
+
 func applyOutboundStealthDefaults(outbound map[string]interface{}) map[string]interface{} {
 	if outbound == nil {
 		return nil
@@ -5218,6 +5283,7 @@ func applyOutboundStealthDefaults(outbound map[string]interface{}) map[string]in
 				utlsMap["fingerprint"] = "chrome"
 			}
 		}
+		applyDefaultTransportALPN(typ, outbound, tls, realityEnabled)
 		return outbound
 	}
 
@@ -5229,11 +5295,21 @@ func applyOutboundStealthDefaults(outbound map[string]interface{}) map[string]in
 			"fingerprint": "chrome",
 		}
 	}
+	applyDefaultTransportALPN(typ, outbound, tls, realityEnabled)
 	return outbound
 }
 
 func sanitizeOutboundForSingBox(outbound map[string]interface{}) map[string]interface{} {
 	outbound = cloneMap(outbound)
+	if strings.EqualFold(strings.TrimSpace(stringFromAny(outbound["type"])), "hysteria2") {
+		if rawPorts, exists := outbound["server_ports"]; exists {
+			if normalized := normalizeHysteria2ServerPortsForSingBox(rawPorts); len(normalized) > 0 {
+				outbound["server_ports"] = normalized
+			} else {
+				delete(outbound, "server_ports")
+			}
+		}
+	}
 	tls, ok := outbound["tls"].(map[string]interface{})
 	if !ok || tls == nil {
 		return outbound

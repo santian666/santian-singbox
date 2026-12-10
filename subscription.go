@@ -359,11 +359,57 @@ func parseClashProxy(proxy map[string]interface{}) (Node, error) {
 	case "socks5", "socks":
 		raw := buildClashSOCKS(proxy)
 		return parseSOCKS(raw)
-	case "http":
+	case "http", "https":
 		return parseClashHTTP(proxy)
+	case "wireguard":
+		return parseClashWireGuard(proxy)
 	default:
 		return Node{}, fmt.Errorf("暂不支持 Clash 协议：%s", firstNonEmpty(stringFromAny(proxy["type"]), "未知"))
 	}
+}
+
+func clashSmuxEnabled(proxy map[string]interface{}) bool {
+	if isTruthy(proxy["mux"]) {
+		return true
+	}
+	if smux, ok := proxy["smux"].(map[string]interface{}); ok {
+		return isTruthy(smux["enabled"])
+	}
+	return false
+}
+
+func clashHeaderHost(headers map[string]interface{}) string {
+	if headers == nil {
+		return ""
+	}
+	return firstNonEmpty(stringFromAny(headers["Host"]), stringFromAny(headers["host"]))
+}
+
+func extractClashHTTPTransportOpts(proxy map[string]interface{}) (path string, host string) {
+	if h2, ok := proxy["h2-opts"].(map[string]interface{}); ok {
+		if paths := stringListFromAny(h2["path"]); len(paths) > 0 {
+			path = paths[0]
+		}
+		if hosts := stringListFromAny(h2["host"]); len(hosts) > 0 {
+			host = strings.Join(hosts, ",")
+		}
+		if path != "" || host != "" {
+			return path, host
+		}
+	}
+	if httpOpts, ok := proxy["http-opts"].(map[string]interface{}); ok {
+		if paths := stringListFromAny(httpOpts["path"]); len(paths) > 0 {
+			path = paths[0]
+		}
+		if headers, ok := httpOpts["headers"].(map[string]interface{}); ok {
+			if hosts := stringListFromAny(headers["Host"]); len(hosts) > 0 {
+				host = strings.Join(hosts, ",")
+			} else if hosts := stringListFromAny(headers["host"]); len(hosts) > 0 {
+				host = strings.Join(hosts, ",")
+			}
+		}
+	}
+	return path, host
 }
 
 func buildClashSS(proxy map[string]interface{}) string {
@@ -371,10 +417,22 @@ func buildClashSS(proxy map[string]interface{}) string {
 	password := stringFromAny(proxy["password"])
 	main := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + password))
 	hostPort := net.JoinHostPort(stringFromAny(proxy["server"]), strconv.Itoa(intFromAny(proxy["port"])))
-	return fmt.Sprintf("ss://%s@%s#%s", main, hostPort, url.QueryEscape(stringFromAny(proxy["name"])))
+	q := url.Values{}
+	if isTruthy(proxy["udp-over-tcp"]) || isTruthy(proxy["uot"]) {
+		q.Set("udp_over_tcp", "1")
+	}
+	if clashSmuxEnabled(proxy) {
+		q.Set("mux", "1")
+	}
+	query := ""
+	if len(q) > 0 {
+		query = "?" + q.Encode()
+	}
+	return fmt.Sprintf("ss://%s@%s%s#%s", main, hostPort, query, url.QueryEscape(stringFromAny(proxy["name"])))
 }
 
 func buildClashVMess(proxy map[string]interface{}) (string, error) {
+	network := firstNonEmpty(stringFromAny(proxy["network"]), stringFromAny(proxy["net"]))
 	data := map[string]interface{}{
 		"v":    "2",
 		"ps":   stringFromAny(proxy["name"]),
@@ -383,9 +441,18 @@ func buildClashVMess(proxy map[string]interface{}) (string, error) {
 		"id":   firstNonEmpty(stringFromAny(proxy["uuid"]), stringFromAny(proxy["id"])),
 		"aid":  strconv.Itoa(firstNonZero(intFromAny(proxy["alterId"]), intFromAny(proxy["alter-id"]))),
 		"scy":  firstNonEmpty(stringFromAny(proxy["cipher"]), "auto"),
-		"net":  firstNonEmpty(stringFromAny(proxy["network"]), stringFromAny(proxy["net"])),
+		"net":  network,
 		"tls":  clashTLSValue(proxy),
 		"sni":  firstNonEmpty(stringFromAny(proxy["servername"]), stringFromAny(proxy["sni"])),
+	}
+	if isTruthy(proxy["skip-cert-verify"]) {
+		data["allowInsecure"] = true
+	}
+	if clashSmuxEnabled(proxy) {
+		data["mux"] = true
+	}
+	if pe := firstNonEmpty(stringFromAny(proxy["packet-encoding"]), stringFromAny(proxy["packet_encoding"]), stringFromAny(proxy["packetEncoding"])); pe != "" {
+		data["packetEncoding"] = pe
 	}
 	if fp := firstNonEmpty(stringFromAny(proxy["client-fingerprint"]), stringFromAny(proxy["fingerprint"])); fp != "" {
 		data["fp"] = fp
@@ -402,9 +469,22 @@ func buildClashVMess(proxy map[string]interface{}) (string, error) {
 		}
 	}
 	if ws, ok := proxy["ws-opts"].(map[string]interface{}); ok {
+		if isTruthy(ws["v2ray-http-upgrade"]) {
+			data["net"] = "httpupgrade"
+		}
 		data["path"] = stringFromAny(ws["path"])
 		if headers, ok := ws["headers"].(map[string]interface{}); ok {
-			data["host"] = stringFromAny(headers["Host"])
+			if host := clashHeaderHost(headers); host != "" {
+				data["host"] = host
+			}
+		}
+	}
+	if hPath, hHost := extractClashHTTPTransportOpts(proxy); hPath != "" || hHost != "" {
+		if hPath != "" {
+			data["path"] = hPath
+		}
+		if hHost != "" {
+			data["host"] = hHost
 		}
 	}
 	if grpc, ok := proxy["grpc-opts"].(map[string]interface{}); ok {
@@ -421,6 +501,8 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 	q := url.Values{}
 	if tls := clashTLSValue(proxy); tls != "" {
 		q.Set("security", tls)
+	} else if (scheme == "trojan" || scheme == "anytls" || scheme == "hysteria2") && !isExplicitFalse(boolLikeString(proxy["tls"])) {
+		q.Set("security", "tls")
 	}
 	if sni := firstNonEmpty(stringFromAny(proxy["servername"]), stringFromAny(proxy["sni"])); sni != "" {
 		q.Set("sni", sni)
@@ -436,6 +518,12 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 	}
 	if flow := stringFromAny(proxy["flow"]); flow != "" {
 		q.Set("flow", flow)
+	}
+	if pe := firstNonEmpty(stringFromAny(proxy["packet-encoding"]), stringFromAny(proxy["packet_encoding"]), stringFromAny(proxy["packetEncoding"])); pe != "" {
+		q.Set("packetEncoding", pe)
+	}
+	if clashSmuxEnabled(proxy) {
+		q.Set("mux", "1")
 	}
 	if reality, ok := proxy["reality-opts"].(map[string]interface{}); ok {
 		if publicKey := firstNonEmpty(stringFromAny(reality["public-key"]), stringFromAny(reality["publicKey"])); publicKey != "" {
@@ -457,14 +545,42 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 	if minIdle := firstNonZero(intFromAny(proxy["min-idle-session"]), intFromAny(proxy["min_idle_session"])); minIdle > 0 {
 		q.Set("min_idle_session", strconv.Itoa(minIdle))
 	}
+	if ports := firstNonEmpty(strings.Join(stringListFromAny(proxy["ports"]), ","), strings.Join(stringListFromAny(proxy["mport"]), ",")); ports != "" {
+		q.Set("mport", ports)
+	}
+	if hop := firstNonEmpty(stringFromAny(proxy["hop-interval"]), stringFromAny(proxy["hop_interval"])); hop != "" {
+		q.Set("hop", hop)
+	}
+	if up := firstNonEmpty(stringFromAny(proxy["up"]), stringFromAny(proxy["up-mbps"]), stringFromAny(proxy["up_mbps"])); up != "" {
+		q.Set("up", up)
+	}
+	if down := firstNonEmpty(stringFromAny(proxy["down"]), stringFromAny(proxy["down-mbps"]), stringFromAny(proxy["down_mbps"])); down != "" {
+		q.Set("down", down)
+	}
+	if obfsType := strings.ToLower(strings.TrimSpace(stringFromAny(proxy["obfs"]))); obfsType == "" || obfsType == "salamander" {
+		if obfsPw := firstNonEmpty(stringFromAny(proxy["obfs-password"]), stringFromAny(proxy["obfs_password"])); obfsPw != "" {
+			q.Set("obfs-password", obfsPw)
+		}
+	}
 	if ws, ok := proxy["ws-opts"].(map[string]interface{}); ok {
+		if isTruthy(ws["v2ray-http-upgrade"]) {
+			q.Set("type", "httpupgrade")
+		}
 		if path := stringFromAny(ws["path"]); path != "" {
 			q.Set("path", path)
 		}
 		if headers, ok := ws["headers"].(map[string]interface{}); ok {
-			if host := stringFromAny(headers["Host"]); host != "" {
+			if host := clashHeaderHost(headers); host != "" {
 				q.Set("host", host)
 			}
+		}
+	}
+	if hPath, hHost := extractClashHTTPTransportOpts(proxy); hPath != "" || hHost != "" {
+		if hPath != "" {
+			q.Set("path", hPath)
+		}
+		if hHost != "" {
+			q.Set("host", hHost)
 		}
 	}
 	if grpc, ok := proxy["grpc-opts"].(map[string]interface{}); ok {
@@ -473,7 +589,7 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 		}
 	}
 	hostPort := net.JoinHostPort(stringFromAny(proxy["server"]), strconv.Itoa(intFromAny(proxy["port"])))
-	return fmt.Sprintf("%s://%s@%s?%s#%s", scheme, url.PathEscape(user), hostPort, q.Encode(), url.QueryEscape(stringFromAny(proxy["name"])))
+	return fmt.Sprintf("%s://%s@%s?%s#%s", scheme, url.User(user).String(), hostPort, q.Encode(), url.QueryEscape(stringFromAny(proxy["name"])))
 }
 
 func buildClashTUIC(proxy map[string]interface{}) string {
@@ -489,24 +605,24 @@ func buildClashTUIC(proxy map[string]interface{}) string {
 	if alpn := strings.Join(stringListFromAny(proxy["alpn"]), ","); alpn != "" {
 		q.Set("alpn", alpn)
 	}
+	if cc := firstNonEmpty(stringFromAny(proxy["congestion-controller"]), stringFromAny(proxy["congestion_controller"]), stringFromAny(proxy["congestion-control"]), stringFromAny(proxy["congestion_control"])); cc != "" {
+		q.Set("congestion_control", cc)
+	}
+	if relayMode := firstNonEmpty(stringFromAny(proxy["udp-relay-mode"]), stringFromAny(proxy["udp_relay_mode"])); relayMode != "" {
+		q.Set("udp_relay_mode", relayMode)
+	}
+	if isTruthy(proxy["reduce-rtt"]) || isTruthy(proxy["reduce_rtt"]) || isTruthy(proxy["zero-rtt-handshake"]) || isTruthy(proxy["zero_rtt_handshake"]) {
+		q.Set("zero_rtt_handshake", "1")
+	}
 	if isTruthy(proxy["skip-cert-verify"]) {
 		q.Set("allowInsecure", "1")
 	}
 	hostPort := net.JoinHostPort(stringFromAny(proxy["server"]), strconv.Itoa(intFromAny(proxy["port"])))
-	return fmt.Sprintf("tuic://%s:%s@%s?%s#%s", url.PathEscape(user), url.PathEscape(password), hostPort, q.Encode(), url.QueryEscape(stringFromAny(proxy["name"])))
+	return fmt.Sprintf("tuic://%s@%s?%s#%s", url.UserPassword(user, password).String(), hostPort, q.Encode(), url.QueryEscape(stringFromAny(proxy["name"])))
 }
 
 func buildClashSOCKS(proxy map[string]interface{}) string {
-	user := stringFromAny(proxy["username"])
-	password := stringFromAny(proxy["password"])
-	auth := ""
-	if user != "" {
-		auth = url.PathEscape(user)
-		if password != "" {
-			auth += ":" + url.PathEscape(password)
-		}
-		auth += "@"
-	}
+	auth := shareUserInfo(stringFromAny(proxy["username"]), stringFromAny(proxy["password"]))
 	hostPort := net.JoinHostPort(stringFromAny(proxy["server"]), strconv.Itoa(intFromAny(proxy["port"])))
 	return fmt.Sprintf("socks5://%s%s#%s", auth, hostPort, url.QueryEscape(stringFromAny(proxy["name"])))
 }
@@ -517,20 +633,104 @@ func parseClashHTTP(proxy map[string]interface{}) (Node, error) {
 	if host == "" || port < 1 || port > 65535 {
 		return Node{}, errors.New("HTTP 节点缺少有效地址或端口")
 	}
-	outbound := map[string]interface{}{
-		"type":        "http",
-		"tag":         tagFromRaw(fmt.Sprintf("http|%s|%d|%s", host, port, stringFromAny(proxy["name"]))),
-		"server":      host,
-		"server_port": port,
+	scheme := "http"
+	if isTruthy(proxy["tls"]) || strings.EqualFold(stringFromAny(proxy["type"]), "https") {
+		scheme = "https"
 	}
-	if username := stringFromAny(proxy["username"]); username != "" {
-		outbound["username"] = username
-		if password := stringFromAny(proxy["password"]); password != "" {
-			outbound["password"] = password
+	q := url.Values{}
+	if scheme == "https" {
+		if sni := firstNonEmpty(stringFromAny(proxy["sni"]), stringFromAny(proxy["servername"])); sni != "" {
+			q.Set("sni", sni)
+		}
+		if isTruthy(proxy["skip-cert-verify"]) {
+			q.Set("allowInsecure", "1")
+		}
+		if fp := firstNonEmpty(stringFromAny(proxy["client-fingerprint"]), stringFromAny(proxy["fingerprint"])); fp != "" {
+			q.Set("fp", fp)
+		}
+		if alpn := strings.Join(stringListFromAny(proxy["alpn"]), ","); alpn != "" {
+			q.Set("alpn", alpn)
 		}
 	}
-	raw, _ := json.Marshal(outbound)
-	return newNode(firstNonEmpty(stringFromAny(proxy["name"]), "HTTP"), "http", host, port, string(raw), outbound), nil
+	if path := stringFromAny(proxy["path"]); path != "" {
+		q.Set("path", path)
+	}
+	if headers, ok := proxy["headers"].(map[string]interface{}); ok {
+		if hHost := clashHeaderHost(headers); hHost != "" {
+			q.Set("host", hHost)
+		}
+	}
+	auth := shareUserInfo(stringFromAny(proxy["username"]), stringFromAny(proxy["password"]))
+	query := ""
+	if len(q) > 0 {
+		query = "?" + q.Encode()
+	}
+	name := firstNonEmpty(stringFromAny(proxy["name"]), strings.ToUpper(scheme))
+	rawURL := fmt.Sprintf("%s://%s%s%s#%s", scheme, auth, net.JoinHostPort(host, strconv.Itoa(port)), query, url.QueryEscape(name))
+	return parseHTTPProxy(rawURL)
+}
+
+func parseClashWireGuard(proxy map[string]interface{}) (Node, error) {
+	host := stringFromAny(proxy["server"])
+	port := intFromAny(proxy["port"])
+	publicKey := firstNonEmpty(stringFromAny(proxy["public-key"]), stringFromAny(proxy["publicKey"]), stringFromAny(proxy["peer-public-key"]))
+	psk := firstNonEmpty(stringFromAny(proxy["pre-shared-key"]), stringFromAny(proxy["preshared-key"]), stringFromAny(proxy["preSharedKey"]))
+	reserved := strings.Join(stringListFromAny(proxy["reserved"]), ",")
+
+	if peers, ok := proxy["peers"].([]interface{}); ok && len(peers) > 0 {
+		if peer, ok := peers[0].(map[string]interface{}); ok {
+			if host == "" {
+				host = stringFromAny(peer["server"])
+			}
+			if port == 0 {
+				port = intFromAny(peer["port"])
+			}
+			if publicKey == "" {
+				publicKey = firstNonEmpty(stringFromAny(peer["public-key"]), stringFromAny(peer["publicKey"]))
+			}
+			if psk == "" {
+				psk = firstNonEmpty(stringFromAny(peer["pre-shared-key"]), stringFromAny(peer["preshared-key"]))
+			}
+			if reserved == "" {
+				reserved = strings.Join(stringListFromAny(peer["reserved"]), ",")
+			}
+		}
+	}
+
+	privateKey := firstNonEmpty(stringFromAny(proxy["private-key"]), stringFromAny(proxy["privateKey"]))
+	var addrs []string
+	for _, field := range []string{"ip", "ipv6"} {
+		if v := strings.TrimSpace(stringFromAny(proxy[field])); v != "" {
+			if !strings.Contains(v, "/") {
+				if strings.Contains(v, ":") {
+					v += "/128"
+				} else {
+					v += "/32"
+				}
+			}
+			addrs = append(addrs, v)
+		}
+	}
+	q := url.Values{}
+	if publicKey != "" {
+		q.Set("publickey", publicKey)
+	}
+	if len(addrs) > 0 {
+		q.Set("address", strings.Join(addrs, ","))
+	}
+	if psk != "" {
+		q.Set("presharedkey", psk)
+	}
+	if reserved != "" {
+		q.Set("reserved", reserved)
+	}
+	if mtu := intFromAny(proxy["mtu"]); mtu > 0 {
+		q.Set("mtu", strconv.Itoa(mtu))
+	}
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	name := firstNonEmpty(stringFromAny(proxy["name"]), "WireGuard")
+	rawURL := fmt.Sprintf("wireguard://%s@%s?%s#%s", url.User(privateKey).String(), hostPort, q.Encode(), url.QueryEscape(name))
+	return parseWireGuard(rawURL)
 }
 
 func clashTLSValue(proxy map[string]interface{}) string {

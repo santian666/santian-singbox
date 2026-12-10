@@ -261,6 +261,10 @@ func parseTrojan(raw string) (Node, error) {
 		return Node{}, errors.New("Trojan 节点缺少密码")
 	}
 	q := u.Query()
+	if strings.TrimSpace(firstNonEmpty(q.Get("security"), q.Get("tls"))) == "" {
+		// 标准 trojan:// 链接默认基于 TLS 传输，除非显式声明 security=none / tls=false
+		q.Set("security", "tls")
+	}
 	outbound := map[string]interface{}{
 		"type":        "trojan",
 		"tag":         tagFromRaw(raw),
@@ -313,10 +317,10 @@ func parseHysteria2(raw string) (Node, error) {
 	if hop := firstNonEmpty(q.Get("hop"), q.Get("hop_interval")); hop != "" {
 		outbound["hop_interval"] = normalizeDurationText(hop)
 	}
-	if up := intFromString(firstNonEmpty(q.Get("upmbps"), q.Get("up_mbps"), q.Get("up"))); up > 0 {
+	if up := parseBandwidthMbps(firstNonEmpty(q.Get("upmbps"), q.Get("up_mbps"), q.Get("up"))); up > 0 {
 		outbound["up_mbps"] = up
 	}
-	if down := intFromString(firstNonEmpty(q.Get("downmbps"), q.Get("down_mbps"), q.Get("down"))); down > 0 {
+	if down := parseBandwidthMbps(firstNonEmpty(q.Get("downmbps"), q.Get("down_mbps"), q.Get("down"))); down > 0 {
 		outbound["down_mbps"] = down
 	}
 	if obfsPassword := firstNonEmpty(q.Get("obfs-password"), q.Get("obfs_password"), q.Get("obfs")); obfsPassword != "" {
@@ -433,6 +437,12 @@ func parseTUIC(raw string) (Node, error) {
 	addNetwork(outbound, q)
 	if cc := firstNonEmpty(q.Get("congestion_control"), q.Get("congestion")); cc != "" {
 		outbound["congestion_control"] = cc
+	}
+	if relayMode := strings.ToLower(strings.TrimSpace(firstNonEmpty(q.Get("udp_relay_mode"), q.Get("udp-relay-mode")))); relayMode == "native" || relayMode == "quic" {
+		outbound["udp_relay_mode"] = relayMode
+	}
+	if isTrue(firstNonEmpty(q.Get("zero_rtt_handshake"), q.Get("zero-rtt-handshake"), q.Get("reduce_rtt"), q.Get("reduce-rtt"))) {
+		outbound["zero_rtt_handshake"] = true
 	}
 	return newNode(decodeName(u.Fragment, "TUIC"), "tuic", host, port, raw, outbound), nil
 }
@@ -613,9 +623,23 @@ func addTLSAndTransport(outbound map[string]interface{}, q url.Values, network s
 		}
 		outbound["transport"] = transport
 	case "http", "h2":
-		outbound["transport"] = map[string]interface{}{"type": "http"}
+		transport := map[string]interface{}{"type": "http"}
+		if path := q.Get("path"); path != "" {
+			transport["path"] = path
+		}
+		if hosts := splitCSV(q.Get("host")); len(hosts) > 0 {
+			transport["host"] = hosts
+		}
+		outbound["transport"] = transport
 	case "httpupgrade":
-		outbound["transport"] = map[string]interface{}{"type": "httpupgrade"}
+		transport := map[string]interface{}{"type": "httpupgrade"}
+		if path := q.Get("path"); path != "" {
+			transport["path"] = path
+		}
+		if host := strings.TrimSpace(q.Get("host")); host != "" {
+			transport["host"] = host
+		}
+		outbound["transport"] = transport
 	}
 }
 
@@ -824,6 +848,51 @@ func parseReserved(value string) []int {
 func intFromString(value string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(value))
 	return n
+}
+
+func parseBandwidthMbps(value string) int {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(value); err == nil && n > 0 {
+		return n
+	}
+	lower := strings.ToLower(value)
+	mult := 1.0
+	switch {
+	case strings.Contains(lower, "gbps") || strings.HasSuffix(lower, "g"):
+		mult = 1000.0
+	case strings.Contains(lower, "kbps") || strings.HasSuffix(lower, "k"):
+		mult = 0.001
+	}
+	end := 0
+	dotSeen := false
+	for end < len(value) {
+		ch := value[end]
+		if ch >= '0' && ch <= '9' {
+			end++
+			continue
+		}
+		if ch == '.' && !dotSeen {
+			dotSeen = true
+			end++
+			continue
+		}
+		break
+	}
+	if end == 0 {
+		return 0
+	}
+	f, err := strconv.ParseFloat(value[:end], 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	mbps := int(f*mult + 0.5)
+	if mbps < 1 {
+		return 1
+	}
+	return mbps
 }
 
 func normalizeDurationText(value string) string {
