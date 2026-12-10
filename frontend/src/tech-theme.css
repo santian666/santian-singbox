@@ -963,16 +963,29 @@ body[data-theme="dark"] .spinner {
 }
 
 .node-edit-card {
-  width: min(500px, 88vw) !important;
-  max-height: min(600px, calc(100vh - 52px)) !important;
-  padding: 14px 16px 12px !important;
+  width: min(516px, 90vw) !important;
+  max-height: min(640px, calc(100vh - 66px)) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 0 !important;
+  padding: 14px 16px 14px !important;
   border-radius: 13px !important;
   background: #ffffff !important;
   border: 1px solid #e4e2ee !important;
   box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16) !important;
+  overflow: hidden !important;
+}
+
+.node-edit-card .confirm-content {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
 }
 
 .node-edit-head {
+  flex: 0 0 auto !important;
   align-items: center !important;
   margin-bottom: 10px !important;
   padding-bottom: 8px !important;
@@ -1006,9 +1019,14 @@ body[data-theme="dark"] .spinner {
 }
 
 .node-edit-form {
-  max-height: min(450px, calc(100vh - 156px)) !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  align-content: start !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
   gap: 6px 10px !important;
-  padding: 2px 4px 2px 1px !important;
+  padding: 2px 6px 6px 1px !important;
 }
 
 .node-edit-section {
@@ -1136,8 +1154,9 @@ body[data-theme="dark"] .spinner {
 }
 
 .node-edit-card .confirm-actions {
+  flex: 0 0 auto !important;
   margin-top: 10px !important;
-  padding-top: 10px !important;
+  padding: 10px 0 2px !important;
   border-top: 1px solid #e4e2ee !important;
 }
 
