@@ -486,9 +486,11 @@ func (m *SingBoxManager) TestNodeMetricWithProgressAndOptions(node Node, metric 
 	if err := cmd.Start(); err != nil {
 		return SpeedResult{}, err
 	}
+	processJob, _ := createKillOnCloseJob(cmd.Process)
 	defer func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+		closeKillOnCloseJob(processJob)
 	}()
 	if err := waitPort("127.0.0.1", port, delayRuntime.portWait); err != nil {
 		return SpeedResult{}, fmt.Errorf("测试代理端口未就绪：%w", err)

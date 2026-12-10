@@ -387,6 +387,12 @@ func buildClashVMess(proxy map[string]interface{}) (string, error) {
 		"tls":  clashTLSValue(proxy),
 		"sni":  firstNonEmpty(stringFromAny(proxy["servername"]), stringFromAny(proxy["sni"])),
 	}
+	if fp := firstNonEmpty(stringFromAny(proxy["client-fingerprint"]), stringFromAny(proxy["fingerprint"])); fp != "" {
+		data["fp"] = fp
+	}
+	if alpn := strings.Join(stringListFromAny(proxy["alpn"]), ","); alpn != "" {
+		data["alpn"] = alpn
+	}
 	if reality, ok := proxy["reality-opts"].(map[string]interface{}); ok {
 		if publicKey := firstNonEmpty(stringFromAny(reality["public-key"]), stringFromAny(reality["publicKey"])); publicKey != "" {
 			data["pbk"] = publicKey
@@ -419,6 +425,12 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 	if sni := firstNonEmpty(stringFromAny(proxy["servername"]), stringFromAny(proxy["sni"])); sni != "" {
 		q.Set("sni", sni)
 	}
+	if fp := firstNonEmpty(stringFromAny(proxy["client-fingerprint"]), stringFromAny(proxy["fingerprint"])); fp != "" {
+		q.Set("fp", fp)
+	}
+	if alpn := strings.Join(stringListFromAny(proxy["alpn"]), ","); alpn != "" {
+		q.Set("alpn", alpn)
+	}
 	if network := firstNonEmpty(stringFromAny(proxy["network"]), stringFromAny(proxy["net"])); network != "" {
 		q.Set("type", network)
 	}
@@ -435,6 +447,15 @@ func buildClashStandardURL(scheme string, proxy map[string]interface{}, user str
 	}
 	if isTruthy(proxy["skip-cert-verify"]) {
 		q.Set("allowInsecure", "1")
+	}
+	if interval := firstNonEmpty(stringFromAny(proxy["idle-session-check-interval"]), stringFromAny(proxy["idle_session_check_interval"])); interval != "" {
+		q.Set("idle_session_check_interval", interval)
+	}
+	if timeout := firstNonEmpty(stringFromAny(proxy["idle-session-timeout"]), stringFromAny(proxy["idle_session_timeout"])); timeout != "" {
+		q.Set("idle_session_timeout", timeout)
+	}
+	if minIdle := firstNonZero(intFromAny(proxy["min-idle-session"]), intFromAny(proxy["min_idle_session"])); minIdle > 0 {
+		q.Set("min_idle_session", strconv.Itoa(minIdle))
 	}
 	if ws, ok := proxy["ws-opts"].(map[string]interface{}); ok {
 		if path := stringFromAny(ws["path"]); path != "" {
@@ -461,6 +482,12 @@ func buildClashTUIC(proxy map[string]interface{}) string {
 	q := url.Values{}
 	if sni := firstNonEmpty(stringFromAny(proxy["servername"]), stringFromAny(proxy["sni"])); sni != "" {
 		q.Set("sni", sni)
+	}
+	if fp := firstNonEmpty(stringFromAny(proxy["client-fingerprint"]), stringFromAny(proxy["fingerprint"])); fp != "" {
+		q.Set("fp", fp)
+	}
+	if alpn := strings.Join(stringListFromAny(proxy["alpn"]), ","); alpn != "" {
+		q.Set("alpn", alpn)
 	}
 	if isTruthy(proxy["skip-cert-verify"]) {
 		q.Set("allowInsecure", "1")

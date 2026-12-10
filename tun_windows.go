@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -517,7 +518,21 @@ func tunReadyMessage(code string) string {
 	}
 }
 
+var (
+	dnsFlushMu       sync.Mutex
+	lastDNSFlushTime time.Time
+)
+
 func flushWindowsDNSCache(logger *Logger) {
+	dnsFlushMu.Lock()
+	now := time.Now()
+	if !lastDNSFlushTime.IsZero() && now.Sub(lastDNSFlushTime) < 2*time.Second {
+		dnsFlushMu.Unlock()
+		return
+	}
+	lastDNSFlushTime = now
+	dnsFlushMu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

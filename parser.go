@@ -459,6 +459,9 @@ func parseAnyTLS(raw string) (Node, error) {
 			"public_key": q.Get("pbk"),
 			"short_id":   q.Get("sid"),
 		}
+		if _, hasUTLS := tls["utls"]; !hasUTLS {
+			tls["utls"] = map[string]interface{}{"enabled": true, "fingerprint": "chrome"}
+		}
 	}
 	outbound := map[string]interface{}{
 		"type":        "anytls",

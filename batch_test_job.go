@@ -872,6 +872,7 @@ func (b *lockedLimitedBuffer) String() string {
 
 type batchCoreProcess struct {
 	cmd        *exec.Cmd
+	processJob uintptr
 	exited     chan struct{}
 	configPath string
 	ports      []int
@@ -897,6 +898,8 @@ func (p *batchCoreProcess) Close() error {
 			case <-time.After(batchCoreCloseWait):
 			}
 		}
+		closeKillOnCloseJob(p.processJob)
+		p.processJob = 0
 		if p.configPath != "" {
 			_ = os.Remove(p.configPath)
 		}
@@ -963,7 +966,8 @@ func startBatchTempCore(ctx context.Context, m *SingBoxManager, nodes []Node, op
 		_ = os.Remove(configPath)
 		return nil, err
 	}
-	process := &batchCoreProcess{cmd: cmd, exited: make(chan struct{}), configPath: configPath, ports: ports}
+	processJob, _ := createKillOnCloseJob(cmd.Process)
+	process := &batchCoreProcess{cmd: cmd, processJob: processJob, exited: make(chan struct{}), configPath: configPath, ports: ports}
 	go func() {
 		_ = cmd.Wait()
 		close(process.exited)

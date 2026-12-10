@@ -60,6 +60,9 @@ type App struct {
 	lastTunConnectivityFailure      time.Time
 	lastTunConnectivityError        string
 	tunConnectivityConsecutiveFails int
+	proxyProbeWindow                [proxyProbeWindowSize]bool
+	proxyProbeWindowLen             int
+	proxyProbeWindowIndex           int
 	lastAutoFailover                time.Time
 	circuitBreakerMu            sync.Mutex
 	circuitBreakerActive        bool
@@ -178,6 +181,9 @@ func NewApp() *App {
 	app.directDNSChecker = newDirectDNSHealthChecker(app)
 	manager.onUnexpectedExit = func(exitErr error) {
 		app.handleUnexpectedCoreExit(exitErr)
+	}
+	manager.onNetworkInterfaceLost = func() {
+		app.handleNetworkInterfaceLost()
 	}
 	return app
 }
@@ -591,6 +597,25 @@ func (a *App) requestQuit(reason string) {
 	}
 }
 
+func (a *App) shutdownSyncForOS(reason string) {
+	if a == nil {
+		return
+	}
+	a.markClosingAllowed()
+	done := make(chan struct{})
+	safeGo(a.logger, reason, func() {
+		defer close(done)
+		a.cleanupAllProxyEffects(reason)
+		if a.logger != nil {
+			a.logger.Close()
+		}
+	})
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+	}
+}
+
 func (a *App) shutdownForSignal(reason string) {
 	a.requestQuit(reason)
 }
@@ -730,6 +755,10 @@ func (a *App) beforeClose(ctx context.Context) (hide bool) {
 		}
 	}()
 	if a.isCloseAllowed() {
+		return false
+	}
+	if isOSShuttingDown() {
+		a.shutdownSyncForOS("系统关机或注销")
 		return false
 	}
 	a.hideWindow()
@@ -3056,7 +3085,7 @@ func (a *App) recordTunStartFailureNoFallback(settings Settings, startErr error)
 	a.lastTunConnectivityCheck = time.Time{}
 	a.lastTunConnectivityFailure = time.Time{}
 	a.lastTunConnectivityError = ""
-	a.tunConnectivityConsecutiveFails = 0
+	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
 	if a.logger != nil {
 		a.logger.Error("TUN 代理启动或出网异常，保持当前代理配置不自动回退直连，请切换可用节点：%v", startErr)
@@ -3091,6 +3120,48 @@ func (a *App) circuitBreakerReason() string {
 	return a.circuitBreakerText
 }
 
+func (a *App) resetProxyProbeHealthLocked() {
+	a.tunConnectivityConsecutiveFails = 0
+	a.proxyProbeWindow = [proxyProbeWindowSize]bool{}
+	a.proxyProbeWindowLen = 0
+	a.proxyProbeWindowIndex = 0
+}
+
+func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFails int, windowFails int, windowLen int) {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+
+	a.proxyProbeWindow[a.proxyProbeWindowIndex] = ok
+	a.proxyProbeWindowIndex = (a.proxyProbeWindowIndex + 1) % proxyProbeWindowSize
+	if a.proxyProbeWindowLen < proxyProbeWindowSize {
+		a.proxyProbeWindowLen++
+	}
+
+	if ok {
+		if effectiveTun(settings) {
+			a.lastTunConnectivityCheck = time.Now()
+		} else {
+			a.lastTunConnectivityCheck = time.Time{}
+		}
+		a.lastTunConnectivityFailure = time.Time{}
+		a.lastTunConnectivityError = ""
+		if a.tunConnectivityConsecutiveFails > 2 {
+			a.tunConnectivityConsecutiveFails -= 2
+		} else {
+			a.tunConnectivityConsecutiveFails = 0
+		}
+	} else {
+		a.tunConnectivityConsecutiveFails++
+	}
+
+	for i := 0; i < a.proxyProbeWindowLen; i++ {
+		if !a.proxyProbeWindow[i] {
+			windowFails++
+		}
+	}
+	return a.tunConnectivityConsecutiveFails, windowFails, a.proxyProbeWindowLen
+}
+
 func (a *App) markTunConnectivityHealthy(settings Settings) {
 	a.healthMu.Lock()
 	if effectiveTun(settings) {
@@ -3100,7 +3171,7 @@ func (a *App) markTunConnectivityHealthy(settings Settings) {
 	}
 	a.lastTunConnectivityFailure = time.Time{}
 	a.lastTunConnectivityError = ""
-	a.tunConnectivityConsecutiveFails = 0
+	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
 	a.setCircuitBreakerActive(false, "")
 }
@@ -3855,6 +3926,11 @@ func (a *App) ensureProxyHealthAsync(reason string) {
 const (
 	proxyHealthFailThreshold      = 10
 	proxyDegradedDelayThresholdMS = 1200
+	proxyProbeWindowSize          = 12
+	proxyProbeDegradedMinSamples  = 6
+	proxyProbeDegradedFailCount   = 3
+	proxyProbeSevereMinSamples    = 12
+	proxyProbeSevereFailCount     = 9
 )
 
 func (a *App) ensureProxyHealth(reason string) {
@@ -4050,8 +4126,16 @@ func (a *App) ensureProxyHealth(reason string) {
 			}
 			a.proxyOpMu.Unlock()
 		}
-		a.markTunConnectivityHealthy(state.Settings)
-		if delayMS > proxyDegradedDelayThresholdMS {
+		_, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, true)
+		a.setCircuitBreakerActive(false, "")
+		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
+			a.setNetworkHealth(
+				"degraded",
+				fmt.Sprintf("节点连接不稳定 (近期 %d/%d 次探测失败)", windowFails, windowLen),
+				"当前节点存在间歇性断流或中转丢包，已保留当前出口不强制切换；如持续卡顿建议切换节点或开启故障自动切换。",
+				false,
+			)
+		} else if delayMS > proxyDegradedDelayThresholdMS {
 			a.setNetworkHealth(
 				"degraded",
 				fmt.Sprintf("节点延迟偏高 (%dms)", delayMS),
@@ -4065,13 +4149,19 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
-	a.healthMu.Lock()
-	a.tunConnectivityConsecutiveFails++
-	fails := a.tunConnectivityConsecutiveFails
-	a.healthMu.Unlock()
-	if fails < proxyHealthFailThreshold {
+	fails, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, false)
+	severeFlapping := windowLen >= proxyProbeSevereMinSamples && windowFails >= proxyProbeSevereFailCount
+	if fails < proxyHealthFailThreshold && !severeFlapping {
 		if a.logger != nil {
 			a.logger.Info("%s：代理出网探测第 %d/%d 次波动，保持当前接管状态不切换：%v", reason, fails, proxyHealthFailThreshold, probeErr)
+		}
+		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
+			a.setNetworkHealth(
+				"degraded",
+				fmt.Sprintf("节点连接不稳定 (近期 %d/%d 次探测失败)", windowFails, windowLen),
+				"当前节点存在间歇性断流或中转丢包，已保留当前出口不强制切换；如持续卡顿建议切换节点或开启故障自动切换。",
+				false,
+			)
 		}
 		return
 	}
@@ -4108,6 +4198,17 @@ func (a *App) ensureProxyHealth(reason string) {
 			return
 		}
 		a.logger.Error("【自动切换】当前无可用备选节点：%v", failoverErr)
+	}
+
+	if fails < proxyHealthFailThreshold {
+		// 严重间歇丢包但尚未完全断死（偶有探测通过）且未启用/无可用自动切换时，展示显著降级提示但不反复弹硬故障模态框
+		a.setNetworkHealth(
+			"degraded",
+			fmt.Sprintf("节点严重丢包/断流 (近期 %d/%d 次探测失败)", windowFails, windowLen),
+			fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 持续高频断流（%v），建议立即手动切换其他节点。", selectedNodeLogName(state.Nodes, state.SelectedID), probeErr),
+			false,
+		)
+		return
 	}
 
 	nodeDownMsg := fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr)
@@ -4680,7 +4781,7 @@ func (a *App) setNetworkHealth(status, title, message string, triggerAlert bool)
 	a.netHealthTitle = title
 	a.netHealthMessage = message
 	notifyHardFault := false
-	if isHardFault && triggerAlert && (prevStatus != status || prevMessage != message) {
+	if isHardFault && triggerAlert && prevStatus != status {
 		a.netHealthFaultSeq++
 		notifyHardFault = true
 	}
@@ -4755,6 +4856,10 @@ func (a *App) refreshEnvironmentOnSwitch(flushDNS bool) {
 
 func (a *App) handleUnexpectedCoreExit(exitErr error) {
 	if a == nil || a.isQuitting() || a.store == nil || a.manager == nil {
+		return
+	}
+	if isOSShuttingDown() {
+		a.shutdownSyncForOS("系统关机或注销")
 		return
 	}
 	state := a.store.Snapshot()
@@ -4893,6 +4998,15 @@ func (a *App) emitState() {
 	if a.ctx != nil {
 		wailsRuntime.EventsEmit(a.ctx, "state-changed")
 	}
+}
+
+func (a *App) handleNetworkInterfaceLost() {
+	if a == nil || a.isQuitting() {
+		return
+	}
+	invalidateDirectDNSCache()
+	a.getDirectDNSChecker().SetForceReselect()
+	a.scheduleResumeHealthChecks()
 }
 
 func (a *App) onSystemSuspend() {

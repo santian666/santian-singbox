@@ -9,6 +9,10 @@ import (
 	"syscall"
 )
 
+func isOSShuttingDown() bool {
+	return false
+}
+
 func (a *App) startShutdownSignalWatcher() {
 	var once sync.Once
 	signals := make(chan os.Signal, 2)

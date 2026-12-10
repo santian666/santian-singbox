@@ -280,9 +280,11 @@ func (m *SingBoxManager) testNodesDelayWithTemporaryCoreConcurrency(nodes []Node
 		}
 		return nil, err
 	}
+	processJob, _ := createKillOnCloseJob(cmd.Process)
 	defer func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+		closeKillOnCloseJob(processJob)
 	}()
 
 	delayRuntime := delayRuntimeFromOptions(options)

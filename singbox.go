@@ -299,6 +299,9 @@ type SingBoxManager struct {
 	coreMissingUntil       time.Time
 	coreVersionFailedUntil time.Time
 	onUnexpectedExit       func(error)
+	onNetworkInterfaceLost func()
+	netLossNotifyMu        sync.Mutex
+	lastNetLossNotifyAt    time.Time
 }
 
 func newRandomClashSecret() string {
@@ -2106,10 +2109,33 @@ func formatSingboxLogLine(line string) string {
 	return strings.TrimSpace(stripANSI(line))
 }
 
+func (m *SingBoxManager) notifyNetworkInterfaceLost() {
+	if m == nil {
+		return
+	}
+	m.netLossNotifyMu.Lock()
+	cb := m.onNetworkInterfaceLost
+	if cb == nil {
+		m.netLossNotifyMu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !m.lastNetLossNotifyAt.IsZero() && now.Sub(m.lastNetLossNotifyAt) < 5*time.Second {
+		m.netLossNotifyMu.Unlock()
+		return
+	}
+	m.lastNetLossNotifyAt = now
+	m.netLossNotifyMu.Unlock()
+	safeGo(m.logger, "物理网卡闪断恢复联动", cb)
+}
+
 func (m *SingBoxManager) logSingboxLine(line string) {
 	text := formatSingboxLogLine(line)
 	if text == "" {
 		return
+	}
+	if strings.Contains(strings.ToLower(text), "missing default interface") {
+		m.notifyNetworkInterfaceLost()
 	}
 	if isSingboxErrorLog(text) {
 		m.logger.Error("内核：%s", text)
@@ -3755,6 +3781,14 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			"outbound":   "direct",
 		})
 	}
+	systemDirectSuffixes := []string{
+		"localhost", "local", "lan", "internal", "home.arpa",
+		"msftconnecttest.com", "msftncsi.com", "time.windows.com",
+	}
+	rules = append(rules,
+		map[string]interface{}{"ip_is_private": true, "clash_mode": "rule", "action": "route", "outbound": "direct"},
+		map[string]interface{}{"domain_suffix": systemDirectSuffixes, "clash_mode": "rule", "action": "route", "outbound": "direct"},
+	)
 	rules = append(rules, map[string]interface{}{
 		"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
 		"clash_mode":    "rule",
@@ -3770,11 +3804,8 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 		}
 	}
 	rules = append(rules,
-		map[string]interface{}{"ip_is_private": true, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_suffix": []string{
-			"cn", "localhost", "local", "lan", "internal", "home.arpa",
-			"jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
-			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
+			"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_keyword": []string{
 			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
@@ -4452,6 +4483,16 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
+	dnsRules = append(dnsRules, map[string]interface{}{
+		"domain_suffix": []string{
+			"localhost", "local", "lan", "internal", "home.arpa",
+			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
+		},
+		"clash_mode": "rule",
+		"action":     "route",
+		"server":     "direct-dns",
+	})
+
 	if settings.FakeDNS {
 		fakeAIRule := map[string]interface{}{
 			"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
@@ -4506,9 +4547,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 
 	dnsRules = append(dnsRules,
 		map[string]interface{}{"domain_suffix": []string{
-			"cn", "localhost", "local", "lan", "internal", "home.arpa",
-			"jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
-			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
+			"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
 		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
 		map[string]interface{}{"domain_keyword": []string{
 			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
@@ -4524,11 +4563,10 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		dnsRules = append(dnsRules, fakeIPRule)
 	}
 	return map[string]interface{}{
-		"servers":           servers,
-		"rules":             dnsRules,
-		"final":             dnsFinal,
-		"strategy":          strategy,
-		"independent_cache": true,
+		"servers":  servers,
+		"rules":    dnsRules,
+		"final":    dnsFinal,
+		"strategy": strategy,
 	}
 }
 
@@ -5155,26 +5193,40 @@ func applyOutboundStealthDefaults(outbound map[string]interface{}) map[string]in
 		return nil
 	}
 	typ := strings.ToLower(strings.TrimSpace(stringFromAny(outbound["type"])))
-	switch typ {
-	case "vless", "vmess", "trojan", "anytls", "http":
-	default:
-		return outbound
+	if typ == "anytls" {
+		// AnyTLS 协议要求建连首包立即携带目标地址，与 TCP Fast Open 互斥；
+		// 同时国内中转/NAT 网关会在 30s 左右静默回收空闲 TCP 连接，设置紧凑的空闲会话巡检可提前剔除半死会话，避免复用已断开连接触发 EOF / wsarecv reset。
+		delete(outbound, "tcp_fast_open")
+		if strings.TrimSpace(stringFromAny(outbound["idle_session_check_interval"])) == "" {
+			outbound["idle_session_check_interval"] = "20s"
+		}
+		if strings.TrimSpace(stringFromAny(outbound["idle_session_timeout"])) == "" {
+			outbound["idle_session_timeout"] = "25s"
+		}
 	}
 	tls, ok := outbound["tls"].(map[string]interface{})
 	if !ok || tls == nil || !boolFromAny(tls["enabled"]) {
 		return outbound
 	}
+	realityMap, _ := tls["reality"].(map[string]interface{})
+	realityEnabled := realityMap != nil && boolFromAny(realityMap["enabled"])
+
 	utlsRaw, hasUTLS := tls["utls"]
-	if !hasUTLS || utlsRaw == nil {
-		tls["utls"] = map[string]interface{}{
-			"enabled":     true,
-			"fingerprint": "chrome",
+	if hasUTLS && utlsRaw != nil {
+		if utlsMap, ok := utlsRaw.(map[string]interface{}); ok && boolFromAny(utlsMap["enabled"]) {
+			if strings.TrimSpace(stringFromAny(utlsMap["fingerprint"])) == "" {
+				utlsMap["fingerprint"] = "chrome"
+			}
 		}
 		return outbound
 	}
-	if utlsMap, ok := utlsRaw.(map[string]interface{}); ok && boolFromAny(utlsMap["enabled"]) {
-		if strings.TrimSpace(stringFromAny(utlsMap["fingerprint"])) == "" {
-			utlsMap["fingerprint"] = "chrome"
+
+	// 仅对 HTTPS 正向代理（http + tls）及 Reality 协议自动补齐 Chrome uTLS 指纹；
+	// 普通 AnyTLS / VLESS / VMess / Trojan 若节点未显式声明 fp，严禁强行注入 Chrome uTLS（避免大包后量子分片或 h2 ALPN 与国内中转/WS 服务端握手冲突）。
+	if typ == "http" || realityEnabled {
+		tls["utls"] = map[string]interface{}{
+			"enabled":     true,
+			"fingerprint": "chrome",
 		}
 	}
 	return outbound
