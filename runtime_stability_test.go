@@ -107,13 +107,31 @@ func TestHotSwitch3000MockNodes(t *testing.T) {
 
 func TestDNSRecheckSupersededByUser(t *testing.T) {
 	state := benchmarkState(1)
-	state.Settings.SystemProxy = true
+	state.Settings.ProxyMap, state.Settings.ProxyMapDetour = true, true
+	state.Settings.MixedPort = 0
+	state.Nodes[0].Address = "192.0.2.10"
+	state.Nodes[0].Outbound = map[string]any{"server": "Entry.Example."}
+	api := httptest.NewServer(http.NotFoundHandler())
+	defer api.Close()
+	original := clashAPIAddress
+	clashAPIAddress = api.Listener.Addr().String()
+	defer func() { clashAPIAddress = original }()
 	manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: "192.0.2.1"}
 	app := &App{store: &Store{state: state}, manager: manager}
+	app.recordProxyProbeResult(state.Settings, false)
+	if app.recentOutage() {
+		t.Fatal("单次失败不能触发恢复")
+	}
+	app.recordProxyProbeResult(state.Settings, false)
 	checker := newDirectDNSHealthChecker(app)
 	checker.getFingerprint = func() networkFingerprint { return networkFingerprint{} }
 	checker.invalidateCache = nil
-	checker.probeDNS = func(string) (time.Duration, bool) { return 0, false }
+	checker.probeHost = func(server, host string) (time.Duration, bool) {
+		if host != "entry.example" {
+			t.Fatalf("未使用实际出站域名：%s", host)
+		}
+		return 0, server == "192.0.2.2"
+	}
 	checker.resolvePlan = func() (string, string) { return "192.0.2.2", "physical" }
 	checker.tryLockProxyOp = func() bool {
 		app.preemptBackgroundChecks()
@@ -126,6 +144,9 @@ func TestDNSRecheckSupersededByUser(t *testing.T) {
 	checker.SetForceReselect()
 	if checker.CheckHealth() {
 		t.Fatal("不应切换 DNS")
+	}
+	if app.operationEpoch.Load() == 0 || app.recoveryInProgress.Load() {
+		t.Fatal("未执行手动抢占，或恢复标记未释放")
 	}
 }
 

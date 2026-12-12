@@ -997,7 +997,7 @@ func (m *SingBoxManager) saveSelectorConfigLocked(selectedTag string) error {
 }
 
 func (m *SingBoxManager) FlushDNS() error {
-	req, err := http.NewRequest(http.MethodPost, "http://"+clashAPIAddress+"/dns/flush", nil)
+	req, err := http.NewRequest(http.MethodPost, "http://"+clashAPIAddress+"/cache/dns/flush", nil)
 	if err != nil {
 		return err
 	}
@@ -5051,7 +5051,8 @@ func verifyProxyURLsContext(parent context.Context, port int, timeout time.Durat
 				resp, err = client.Do(req)
 				if resp != nil {
 					_ = resp.Body.Close()
-					if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+					if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300 ||
+						(req.URL.Path == "/generate_204" && resp.StatusCode != http.StatusNoContent)) {
 						err = fmt.Errorf("HTTP %d", resp.StatusCode)
 					}
 				}

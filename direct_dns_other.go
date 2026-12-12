@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"net"
 	"time"
 )
@@ -16,22 +15,8 @@ func detectPhysicalDNSServers() (primary, secondary []string) {
 	return nil, nil
 }
 
-func probeDirectUDPDNS(server string) (time.Duration, bool) {
-	start := time.Now()
-	resolver := net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: 800 * time.Millisecond}
-			return dialer.DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
-		},
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
-	defer cancel()
-	_, err := resolver.LookupHost(ctx, "www.microsoft.com")
-	if err != nil {
-		return 0, false
-	}
-	return time.Since(start), true
+func newDirectPhysicalUDPDialerForTarget(_ net.IP, timeout time.Duration) *net.Dialer {
+	return &net.Dialer{Timeout: timeout}
 }
 
 func currentNetworkFingerprint() networkFingerprint {

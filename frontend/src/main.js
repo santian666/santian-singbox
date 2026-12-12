@@ -2015,7 +2015,7 @@ var ia = ln((an, sn) => {
           <div class="toolbox-grid">
             <button id="flushDnsCacheTool" class="toolbox-action" data-network-tool="flush_dns" type="button">
               <strong>清理电脑 DNS 缓存</strong>
-              <span>运行 ipconfig /flushdns</span>
+              <span>刷新系统、内核与测速缓存</span>
             </button>
             <button id="repairWinsockTool" class="toolbox-action" data-network-tool="repair_winsock" type="button">
               <strong>Winsock/LSP 修复</strong>
@@ -6041,7 +6041,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
             P(t.success ? "已打开 Windows 网络重置设置页" : "网络重置页面打开失败");
             return;
           }
-          (showNetworkToolResult(t), P(t.success ? "网络工具运行完成" : "网络工具运行失败"));
+          (showNetworkToolResult(t), P(t.success ? "网络工具运行完成" : "操作未全部完成，请查看详情"));
         } catch (t) {
           if (!(await handleAdminRestartRequired(t, null))) throw t;
         }
@@ -6476,9 +6476,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       c("clearIperfOutput").addEventListener("click", () => {
         ((s.iperfOutput = []), st());
       }),
-      c("flushDnsCacheTool").addEventListener("click", () => runNetworkTool("flush_dns")),
-      c("networkToolClose").addEventListener("click", () => c("networkToolDialog").classList.add("hidden")),
-      c("networkToolDialog").addEventListener("click", (e) => {}));
+      c("networkToolClose").addEventListener("click", () => c("networkToolDialog").classList.add("hidden")));
   }
   function Fr(e) {
     ((s.testerTab = ["batch", "mtr", "iperf3", "localSpeedtest", "toolbox"].includes(e) ? e : "batch"),
@@ -6614,11 +6612,10 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   }
   function Hr(e) {
     if (!(e != null && e.raw) || s.testStopRequested) return;
-    const t = s.testNodes.findIndex((a) => a.raw === e.raw);
+    const t = s.testNodes.findIndex((a) => a.raw === e.raw && a.speedRunId === s.testRunId);
     if (t < 0) return;
     const n = s.testNodes[t];
-    n.speedRunId === s.testRunId &&
-      (e.downloadMbps > 0 && (n.downloadMbps = Number(e.downloadMbps || 0)),
+    (e.downloadMbps > 0 && (n.downloadMbps = Number(e.downloadMbps || 0)),
       e.uploadMbps > 0 && (n.uploadMbps = Number(e.uploadMbps || 0)),
       (n.status = e.status || dt("speed")),
       (n.error = ""),
@@ -6948,6 +6945,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         (r.status = en(r.error)),
         n || P($t(t)));
     } finally {
+      if (t === "speed" && r.speedRunId === a) delete r.speedRunId;
       (S && (s.testBusyKeys.delete(o), s.testBusyKey === u && (s.testBusyKey = "")), ne(), se());
     }
   }

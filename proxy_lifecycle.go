@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -106,6 +109,81 @@ func (a *App) lockProbeResult(ctx context.Context, pid int, id string) bool {
 	return true
 }
 
+type tunFaultState struct {
+	pid       int
+	id, code  string
+	first     time.Time
+	attempted bool
+}
+
+// 仅处理已确认的设备、路由或 DNS 配置消失，不把 Windows 查询错误当成网卡掉线。
+func tunFaultKind(code string) string {
+	kind, _, _ := strings.Cut(code, ":")
+	switch kind {
+	case "MISSING_ADAPTER", "ADAPTER_DOWN", "MISSING_ROUTE", "MISSING_DNS":
+		return kind
+	}
+	return ""
+}
+
+// 调用方持有代理操作锁。每次持续故障只重建一次，保留原节点及所有入口设置。
+func (a *App) recoverMissingTun(ctx context.Context, pid int, latest PersistState, code string) bool {
+	kind := tunFaultKind(code)
+	now := time.Now()
+	a.healthMu.Lock()
+	f := &a.tunFault
+	if kind == "" {
+		*f = tunFaultState{}
+		a.healthMu.Unlock()
+		return false
+	}
+	if f.pid != pid || f.id != latest.SelectedID || f.code != kind {
+		*f = tunFaultState{pid: pid, id: latest.SelectedID, code: kind, first: now}
+	}
+	wait := now.Sub(f.first) < 3*time.Second
+	limited := f.attempted || now.Sub(a.lastHealthRestart) < time.Minute
+	a.healthMu.Unlock()
+	if wait {
+		a.setNetworkHealth("degraded", "TUN 接管待复核", tunReadyMessage(code), false)
+		return true
+	}
+	if limited || isOSShuttingDown() || !a.recoveryInProgress.CompareAndSwap(false, true) {
+		return false
+	}
+	defer a.recoveryInProgress.Store(false)
+	state := a.store.Snapshot()
+	if !effectiveTun(state.Settings) || !a.probeCurrent(ctx, pid, state.SelectedID) || state.SelectedID != latest.SelectedID {
+		return true
+	}
+	a.persistTraffic()
+	if current, ok := tunReadyState(); ok || tunFaultKind(current) != kind {
+		a.healthMu.Lock()
+		a.tunFault = tunFaultState{}
+		a.healthMu.Unlock()
+		return true
+	}
+	if !a.probeCurrent(ctx, pid, state.SelectedID) || isOSShuttingDown() {
+		return true
+	}
+	a.healthMu.Lock()
+	f.attempted = true
+	a.lastHealthRestart = now
+	a.healthMu.Unlock()
+	a.logger.Info("TUN 连续异常，保留当前节点并重建入口：%s", tunReadyMessage(code))
+	a.cancelBackgroundChecks()
+	if err := a.manager.restartWithDNS(state, true, a.manager.RunningDirectDNS()); err != nil {
+		a.logger.Error("TUN 自动恢复失败：%v", err)
+		a.enableTunKillSwitchIfConfigured(state.Settings)
+		a.setNetworkHealth("core_down", "TUN 自动恢复失败", err.Error(), true)
+		return true
+	}
+	a.syncAlwaysOnWFPKillSwitch(state.Settings)
+	_ = disableKillSwitch(a.root, a.logger)
+	a.initTrafficBaseline(state.SelectedID, state.Nodes)
+	a.checkSelectedExit(state)
+	return true
+}
+
 func (a *App) ensureSelectedOutbound(ctx context.Context, pid int, state PersistState) bool {
 	node, ok := findSelectedNode(state.Nodes, state.SelectedID)
 	if !ok {
@@ -153,8 +231,111 @@ func (a *App) checkSelectedExit(state PersistState) {
 	}
 	if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
 		a.setNetworkHealth("checking", "出网验证中", "", false)
-		a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
+		a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings)
 	}
+}
+
+// 选择器与入口必须分别通过。单侧失败不能证明当前节点已经失效。
+type proxyPathResult struct {
+	delayMS                         int
+	selector, mixed, tunDNS, system error
+}
+
+func (r proxyPathResult) outboundFailed() bool {
+	return r.system == nil && r.selector != nil && r.mixed != nil
+}
+
+func (r proxyPathResult) title() string {
+	switch {
+	case r.system != nil:
+		return "系统代理入口异常"
+	case r.outboundFailed():
+		return "出网待复核"
+	case r.selector != nil:
+		return "节点出站待复核"
+	case r.mixed != nil:
+		return "本地代理入口异常"
+	case r.tunDNS != nil:
+		return "TUN DNS 异常"
+	}
+	return "出网正常"
+}
+
+func (r proxyPathResult) err() error {
+	switch {
+	case r.system != nil:
+		return fmt.Errorf("系统代理入口未确认：%w", r.system)
+	case r.outboundFailed():
+		return fmt.Errorf("节点出站与本地代理均未通过：%w", errors.Join(r.selector, r.mixed))
+	case r.selector != nil:
+		return fmt.Errorf("本地代理可用，节点出站待复核：%w", r.selector)
+	case r.mixed != nil:
+		return fmt.Errorf("节点出站可用，本地代理入口异常：%w", r.mixed)
+	case r.tunDNS != nil:
+		return fmt.Errorf("代理出站可用，TUN DNS 异常：%w", r.tunDNS)
+	}
+	return nil
+}
+
+func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Settings, timeout time.Duration) proxyPathResult {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	mixed := make(chan error, 1)
+	go func() {
+		// 正常时只访问一个站点，失败后用剩余预算复核其他站点。
+		err := verifyProxyURLsContext(ctx, settings.MixedPort, timeout/2, tunConnectivityProbeURLs[2:])
+		if err != nil && ctx.Err() == nil {
+			err = verifyProxyURLsContext(ctx, settings.MixedPort, timeout, tunConnectivityProbeURLs[:2])
+		}
+		mixed <- err
+	}()
+	var result proxyPathResult
+	var dns chan error
+	if settings.Tun {
+		dns = make(chan error, 1)
+		go func() { dns <- checkTunDNS(ctx) }()
+	}
+	result.delayMS, result.selector = m.testNodeDelayViaClashAPIContext(ctx, "proxy", "", timeout)
+	result.mixed = <-mixed
+	if dns != nil {
+		result.tunDNS = <-dns
+	}
+	if runtime.GOOS == "windows" && settings.SystemProxy && parent.Err() == nil {
+		issue, err := systemProxyConfigurationIssueForPort(settings.MixedPort)
+		result.system = err
+		if issue != "" {
+			result.system = errors.New(issue)
+		}
+	}
+	return result
+}
+
+// GUI 自身会被分流，显式绑定虚拟网卡查询；这里允许返回 FakeIP。
+func checkTunDNS(ctx context.Context) error {
+	dialer := net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP("172.19.0.1")}}
+	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "udp4", "172.19.0.2:53")
+	}}
+	var err error
+	for _, host := range []string{"cp.cloudflare.com.", "connectivitycheck.gstatic.com."} {
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		var ips []net.IP
+		ips, err = resolver.LookupIP(probe, "ip4", host)
+		cancel()
+		if err == nil && len(ips) > 0 {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if err == nil {
+		err = errors.New("虚拟网卡未返回地址")
+	}
+	return err
 }
 
 func (a *App) scheduleDNSHealth() {

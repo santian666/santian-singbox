@@ -53,15 +53,13 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 	case "flush_dns":
 		return a.flushDnsTool(), nil
 	case "clear_proxy":
-		return a.clearProxySettings(), nil
+		return a.clearProxySettings(false), nil
 	case "repair_proxy_residual":
-		return a.repairProxyResidual(), nil
+		return a.clearProxySettings(true), nil
 	case "renew_dhcp":
-		return a.runNetworkToolCommand("刷新 DHCP 租约", "ipconfig /release & ipconfig /renew", "DHCP 租约已刷新。"), nil
+		return a.runNetworkToolCommand("刷新 DHCP 租约", "ipconfig /renew", "DHCP 续租命令已完成。"), nil
 	case "sync_time":
 		return a.syncTimeTool(), nil
-	case "repair_uwp_loopback":
-		return a.repairUwpLoopback(), nil
 	case "kill_occupied_port":
 		return a.killOccupiedPort(), nil
 	case "clear_terminal_git_proxy":
@@ -74,36 +72,40 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 		return NetworkToolResult{}, errors.New("已请求管理员权限重启，请在新窗口中重新执行网络工具")
 	}
 	switch tool {
+	case "repair_uwp_loopback":
+		return a.repairUwpLoopback(), nil
 	case "repair_winsock":
 		return a.runNetworkToolCommand("Winsock/LSP 修复", "netsh winsock reset", "Winsock/LSP 已修复，部分系统需要重启后完全生效。"), nil
 	case "reset_tcpip":
 		return a.runNetworkToolCommand("TCP/IP 协议栈重置", "netsh int ip reset", "TCP/IP 协议栈已重置，部分系统需要重启后完全生效。"), nil
 	case "cleanup_tun_residual":
-		stoppedRunning := false
-		if a.manager != nil && a.manager.Running() && a.store != nil && effectiveTun(a.store.Snapshot().Settings) {
-			_ = a.Stop()
-			stoppedRunning = true
+		result = NetworkToolResult{Name: "清理 TUN 残留", Command: "清理并复查 SanTian 虚拟网卡", Success: true}
+		if !a.lockProxyOperation(2 * time.Second) {
+			result.step("清理 TUN", errProxyOperationBusy)
+			return result, nil
+		}
+		defer a.proxyOpMu.Unlock()
+		if a.manager != nil && a.manager.Running() && a.store != nil && effectiveTun(a.store.healthSnapshot().Settings) {
+			result.step("停止 TUN 代理", a.stopProxyForUser())
+			a.emitState()
+			if !result.Success || a.manager.Running() {
+				result.step("清理 TUN", errors.New("未确认内核已停止，已取消清理"))
+				return result, nil
+			}
 		}
 		summary := cleanupTunInterfaceWithSummary(a.logger)
 		if a.manager == nil || !a.manager.Running() {
 			a.disableAllKillSwitches()
 		}
-		var output string
-		prefix := ""
-		if stoppedRunning {
-			prefix = "✔ 已先安全停止正在运行的 TUN 代理内核\n"
-		}
 		if summary != "" {
-			output = fmt.Sprintf("已成功清理 TUN 残留设备与路由：\n%s✔ %s\n请重新开启 TUN 验证是否恢复正常。", prefix, summary)
-		} else {
-			output = fmt.Sprintf("已执行 TUN 残留清理。\n%s✔ 检测完毕：未发现残留 TUN 虚拟网卡或异常路由，系统处于干净状态。\n请重新开启 TUN 验证是否恢复。", prefix)
+			result.Output += "\n处理记录：" + summary
 		}
-		return NetworkToolResult{
-			Name:    "清理 TUN 残留",
-			Command: "清理 SanTian/历史 Wintun 网卡、路由和 DNS",
-			Output:  output,
-			Success: true,
-		}, nil
+		if hasAnyTunAdapterResidual() || hasOrphanedSingTunPnPDevice() || strings.Contains(summary, "ERR:") {
+			result.step("复查 TUN", errors.New("仍检测到残留设备或清理错误"))
+		} else {
+			result.step("复查未发现 TUN 残留网卡", nil)
+		}
+		return result, nil
 	case "fix_firewall_rule":
 		return a.fixFirewallRule(), nil
 	case "toggle_ipv6":
@@ -113,216 +115,130 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 	}
 }
 
-func (a *App) flushDnsTool() NetworkToolResult {
-	var steps []string
-	successCount := 0
-
-	// 1. Win32 API 原生刷新 DNS 解析器缓存
-	if err := dnsapiDLL.Load(); err == nil {
-		r1, _, _ := dnsFlushResolverCacheProc.Call()
-		if r1 != 0 {
-			steps = append(steps, "✔ Windows 系统 DNS 解析缓存已通过 Win32 API 立即清空 (DnsFlushResolverCache)")
-			successCount++
-		}
+func (r *NetworkToolResult) step(name string, err error) {
+	if r.Output != "" {
+		r.Output += "\n"
 	}
-
-	// 2. PowerShell Clear-DnsClientCache
-	psExe := systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`)
-	psOut, psErr := runCommandOutput(psExe, "-NoProfile", "-Command", "Clear-DnsClientCache")
-	if psErr == nil {
-		steps = append(steps, "✔ Windows DNS 客户端缓存已清空 (Clear-DnsClientCache)")
-		successCount++
-	} else if len(strings.TrimSpace(psOut)) > 0 {
-		steps = append(steps, "ℹ PowerShell DNS 客户端："+strings.TrimSpace(psOut))
+	if err != nil {
+		r.Success = false
+		r.ExitCode = 1
+		r.Output += fmt.Sprintf("失败：%s：%v", name, err)
+		return
 	}
-
-	// 3. ipconfig /flushdns
-	cmdOut, cmdErr := runCommandOutput("cmd", "/d", "/c", "chcp 65001>nul & ipconfig /flushdns")
-	cleanedCmdOut := strings.TrimSpace(stripANSI(cmdOut))
-	if cmdErr == nil {
-		steps = append(steps, "✔ 系统命令解析器缓存已刷新 (ipconfig /flushdns)")
-		successCount++
-	} else {
-		steps = append(steps, "⚠ ipconfig /flushdns："+cleanedCmdOut)
-	}
-
-	// 4. sing-box 内核 DNS 缓存与连接池清理
-	kernelCleared := false
-	if a.manager != nil && a.manager.Running() {
-		if err := a.manager.FlushDNS(); err == nil {
-			kernelCleared = true
-		}
-		if err := a.manager.CloseConnections(); err == nil {
-			steps = append(steps, "✔ sing-box 内核活动连接池已释放 (迫使应用重新解析域名并建连)")
-			kernelCleared = true
-		}
-		// 清理 FakeIP 残留 TCP 僵尸连接
-		closeStaleFakeIPTCPConnections(a.logger)
-		steps = append(steps, "✔ 历史 FakeIP 僵尸 TCP 连接已清理")
-	}
-	if kernelCleared {
-		steps = append(steps, "✔ sing-box 内核 DNS 缓存与连接池已完成刷新")
-		successCount++
-	} else {
-		steps = append(steps, "ℹ sing-box 内核：当前未运行或处于直连就绪状态")
-	}
-
-	steps = append(steps, "")
-	steps = append(steps, "💡 浏览器提示：Chrome、Edge 等现代浏览器内置有独立的 DNS 缓存与 Socket 连接池。若浏览器仍访问旧 IP，可在浏览器中按 Ctrl+F5 强制刷新页面，或在浏览器地址栏打开 chrome://net-internals/#dns 点击 Clear host cache。")
-
-	return NetworkToolResult{
-		Name:    "清理电脑 DNS 缓存",
-		Command: "DnsFlushResolverCache & Clear-DnsClientCache & ipconfig /flushdns & sing-box DNS刷新",
-		Output:  strings.Join(steps, "\n"),
-		Success: successCount > 0,
-	}
+	r.Output += "完成：" + name
 }
 
-func (a *App) clearProxySettings() NetworkToolResult {
-	var steps []string
-	if a.manager == nil || !a.manager.Running() {
-		a.disableAllKillSwitches()
-	}
-	if err := DisableSystemProxy(); err != nil {
-		steps = append(steps, fmt.Sprintf("⚠ 关闭 Windows 系统代理失败：%v", err))
-	} else {
-		steps = append(steps, "✔ 已成功关闭 Windows 系统代理并通知 WinINet/浏览器生效")
-	}
-	if hasAdminPrivileges() {
-		out, err := runCommandOutput(netshExePath(), "winhttp", "reset", "proxy")
-		if err == nil {
-			steps = append(steps, "✔ WinHTTP 系统底层代理已重置 (直连)")
-		} else {
-			steps = append(steps, "ℹ WinHTTP 重置提示："+strings.TrimSpace(stripANSI(out)))
+func flushSystemDNS() error {
+	if dnsFlushResolverCacheProc.Find() == nil {
+		if ok, _, _ := dnsFlushResolverCacheProc.Call(); ok != 0 {
+			return nil
 		}
-	} else {
-		steps = append(steps, "ℹ 当前为普通权限，已跳过 WinHTTP 服务重置（如需重置 WinHTTP 请以管理员身份运行）")
 	}
-	if a.store != nil && a.lockProxyOperation(2*time.Second) {
-		state := a.store.Snapshot()
-		changed := false
-		stoppedCore := false
-		if state.Settings.SystemProxy {
-			state.Settings.SystemProxy = false
-			_ = a.store.UpdateSettings(state.Settings)
-			changed = true
+	_, err := runCommandOutputWithEnvTimeout(5*time.Second, nil, systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache -ErrorAction Stop")
+	if err != nil {
+		return fmt.Errorf("Windows 刷新失败，请检查 DNS 客户端服务和权限：%w", err)
+	}
+	return nil
+}
+
+func (a *App) flushDnsTool() NetworkToolResult {
+	result := NetworkToolResult{Name: "清理电脑 DNS 缓存", Command: "刷新 sing-box、Windows 和测速 DNS 缓存", Success: true}
+	// 先刷新上游，避免系统在刷新期间重新缓存旧解析结果。
+	if a.manager != nil && a.manager.Running() {
+		result.step("刷新 sing-box DNS 缓存", a.manager.FlushDNS())
+	} else {
+		result.Output = "跳过：sing-box 未运行"
+	}
+	result.step("刷新 Windows DNS 缓存", flushSystemDNS())
+	clearTestDNSCache()
+	result.step("清理测速解析缓存和直连 DNS 选择缓存", nil)
+	result.Output += "\n新查询会重新填充缓存。保留现有连接和 FakeIP 映射，不清理浏览器独立缓存。"
+	return result
+}
+
+func (a *App) clearProxySettings(residual bool) NetworkToolResult {
+	result := NetworkToolResult{Name: "清除代理设置", Command: "关闭系统代理并重置 WinHTTP", Success: true}
+	if residual {
+		result.Name = "清理代理残留"
+		result.Command += "，清理代理环境变量与 DNS 缓存"
+	}
+	if !a.lockProxyOperation(2 * time.Second) {
+		result.step("关闭系统代理", errProxyOperationBusy)
+		return result
+	}
+	defer a.proxyOpMu.Unlock()
+	result.step("关闭并核验 Windows 系统代理", DisableSystemProxy())
+	if !result.Success {
+		return result
+	}
+	if a.store != nil {
+		settings := a.store.healthSnapshot().Settings
+		if settings.SystemProxy {
+			settings.SystemProxy = false
+			result.step("保存系统代理开关", a.store.UpdateSettings(settings))
+			if !result.Success {
+				return result
+			}
 		}
-		if !shouldRunProxy(state.Settings) {
+		if !shouldRunProxy(settings) {
 			if a.manager != nil && a.manager.Running() {
 				a.persistTraffic()
-				_ = a.manager.StopWithoutSystemProxyCleanup()
+				result.step("停止代理内核", a.manager.StopWithoutSystemProxyCleanup())
+				if !result.Success {
+					a.emitState()
+					return result
+				}
 				a.resetTrafficTracking()
-				stoppedCore = true
 			}
 			a.disableAllKillSwitches()
 			a.clearNetworkHealth()
 			a.clearExitInfo()
 		} else if a.manager != nil && a.manager.Running() {
-			a.syncAlwaysOnWFPKillSwitch(state.Settings)
+			a.syncAlwaysOnWFPKillSwitch(settings)
 		}
-		a.proxyOpMu.Unlock()
-		if changed || stoppedCore {
-			a.emitState()
-			steps = append(steps, "✔ 客户端界面系统代理开关已同步关闭")
+		a.emitState()
+	}
+	if hasAdminPrivileges() {
+		_, err := runCommandOutput(netshExePath(), "winhttp", "reset", "proxy")
+		result.step("重置 WinHTTP 代理", err)
+	} else {
+		result.Output += "\n跳过：重置 WinHTTP 需要管理员权限"
+		result.Success = false
+		result.ExitCode = 1
+	}
+	if residual {
+		result.step("清理代理环境变量并通知系统", clearProxyEnvironmentVariables(false))
+		dns := a.flushDnsTool()
+		result.Output += "\n" + dns.Output
+		if !dns.Success {
+			result.Success, result.ExitCode = false, 1
 		}
 	}
-	return NetworkToolResult{
-		Name:    "清除代理设置",
-		Command: "DisableSystemProxy & netsh winhttp reset proxy",
-		Output:  strings.Join(steps, "\n"),
-		Success: true,
-	}
+	return result
 }
 
-func clearProxyEnvironmentVariables(includeNoProxy bool) {
-	names := "'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'"
+func clearProxyEnvironmentVariables(includeNoProxy bool) error {
+	names := "'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY'"
 	if includeNoProxy {
-		names += ",'NO_PROXY','no_proxy'"
+		names += ",'NO_PROXY'"
 	}
 	envScript := fmt.Sprintf(`
-$envKey = 'HKCU:\Environment'
-foreach ($name in %s) {
-  Remove-ItemProperty -Path $envKey -Name $name -ErrorAction SilentlyContinue
-}
+$ErrorActionPreference = 'Stop'
+$targets = @('User')
 if ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent().IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  $sysKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+  $targets += 'Machine'
+}
+foreach ($target in $targets) {
   foreach ($name in %s) {
-    Remove-ItemProperty -Path $sysKey -Name $name -ErrorAction SilentlyContinue
+    if ($null -ne [Environment]::GetEnvironmentVariable($name, $target)) {
+      [Environment]::SetEnvironmentVariable($name, $null, $target)
+      if ($null -ne [Environment]::GetEnvironmentVariable($name, $target)) { exit 1 }
+    }
   }
 }
-try {
-  Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
-[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
-"@ -ErrorAction SilentlyContinue
-  [Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 2, 2000, [ref][UIntPtr]::Zero) | Out-Null
-} catch {}
-`, names, names)
-	_, _ = runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", envScript)
-}
-
-func (a *App) repairProxyResidual() NetworkToolResult {
-	var steps []string
-	if a.manager == nil || !a.manager.Running() {
-		a.disableAllKillSwitches()
-	}
-	if err := DisableSystemProxy(); err != nil {
-		steps = append(steps, fmt.Sprintf("⚠ 清理系统代理失败：%v", err))
-	} else {
-		steps = append(steps, "✔ 系统代理设置已关闭并通知系统生效")
-	}
-	clearProxyEnvironmentVariables(false)
-	steps = append(steps, "✔ 用户的 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量已清理")
-	if hasAdminPrivileges() {
-		steps = append(steps, "✔ 系统级 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 环境变量已同步清理")
-	}
-	steps = append(steps, "✔ 已广播 WM_SETTINGCHANGE 刷新系统全局环境变量")
-
-	// 清理 DNS
-	flushWindowsDNSCache(a.logger)
-	steps = append(steps, "✔ 系统 DNS 解析缓存已清理")
-
-	if hasAdminPrivileges() {
-		out, err := runCommandOutput(netshExePath(), "winhttp", "reset", "proxy")
-		if err == nil {
-			steps = append(steps, "✔ WinHTTP 代理已重置")
-		} else {
-			steps = append(steps, "ℹ WinHTTP："+strings.TrimSpace(stripANSI(out)))
-		}
-	}
-
-	if a.store != nil && a.lockProxyOperation(2*time.Second) {
-		state := a.store.Snapshot()
-		changed := false
-		if state.Settings.SystemProxy {
-			state.Settings.SystemProxy = false
-			_ = a.store.UpdateSettings(state.Settings)
-			changed = true
-		}
-		if !shouldRunProxy(state.Settings) {
-			if a.manager != nil && a.manager.Running() {
-				a.persistTraffic()
-				_ = a.manager.StopWithoutSystemProxyCleanup()
-				a.resetTrafficTracking()
-				changed = true
-			}
-			a.disableAllKillSwitches()
-			a.clearNetworkHealth()
-			a.clearExitInfo()
-		} else if a.manager != nil && a.manager.Running() {
-			a.syncAlwaysOnWFPKillSwitch(state.Settings)
-		}
-		a.proxyOpMu.Unlock()
-		if changed {
-			a.emitState()
-		}
-	}
-	return NetworkToolResult{
-		Name:    "清理代理残留",
-		Command: "清理系统代理、WinHTTP、代理环境变量与 DNS 缓存",
-		Output:  strings.Join(steps, "\n"),
-		Success: true,
-	}
+`, names)
+	_, err := runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", envScript)
+	return err
 }
 
 func (a *App) checkSystemProxy() NetworkToolResult {
@@ -365,7 +281,7 @@ func (a *App) checkLocalProxyPort() NetworkToolResult {
 		port = a.store.Snapshot().Settings.MixedPort
 	}
 	open := tcpPortOpen("127.0.0.1", port, 800*time.Millisecond)
-	items, _ := findTCPPortProcesses("127.0.0.1", port)
+	items, err := findTCPPortProcesses("127.0.0.1", port)
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("本地代理端口：%d\n", port))
 	if open {
@@ -373,13 +289,15 @@ func (a *App) checkLocalProxyPort() NetworkToolResult {
 	} else {
 		b.WriteString("端口状态：未监听 (Closed)\n")
 	}
-	if len(items) > 0 {
+	if err != nil {
+		fmt.Fprintf(&b, "查询监听进程失败：%v\n", err)
+	} else if len(items) > 0 {
 		b.WriteString("监听进程：\n")
 		for _, item := range items {
 			b.WriteString(fmt.Sprintf("  - %s\n", processLabel(item)))
 		}
 	} else if open {
-		b.WriteString("端口已打开，由内核正常监听。\n")
+		b.WriteString("端口已打开，未确认监听进程。\n")
 	} else {
 		b.WriteString("未检测到监听该端口的进程。\n")
 	}
@@ -387,7 +305,7 @@ func (a *App) checkLocalProxyPort() NetworkToolResult {
 		Name:    "检查本地代理端口",
 		Command: fmt.Sprintf("netstat -ano | findstr :%d", port),
 		Output:  strings.TrimSpace(b.String()),
-		Success: open,
+		Success: open && err == nil && len(items) > 0,
 	}
 }
 
@@ -405,7 +323,7 @@ func (a *App) openNetworkResetSettings() NetworkToolResult {
 	}
 	var lastErr error
 	for _, uri := range candidates {
-		if err := exec.Command("cmd", "/d", "/c", "start", "", uri).Start(); err != nil {
+		if _, err := runCommandOutput("cmd", "/d", "/c", "start", "", uri); err != nil {
 			lastErr = err
 			continue
 		}
@@ -431,9 +349,6 @@ func (a *App) openNetworkResetSettings() NetworkToolResult {
 
 func (a *App) syncTimeTool() NetworkToolResult {
 	var steps []string
-	now := time.Now()
-	steps = append(steps, fmt.Sprintf("本地系统时间：%s", now.Format("2006-01-02 15:04:05.000 (MST)")))
-
 	ntpServers := []string{
 		"ntp.aliyun.com:123",
 		"time.windows.com:123",
@@ -479,36 +394,37 @@ func (a *App) syncTimeTool() NetworkToolResult {
 		}
 	}
 
+	now := time.Now()
+	steps = append(steps, fmt.Sprintf("本地系统时间：%s", now.Format("2006-01-02 15:04:05.000 (MST)")))
 	steps = append(steps, fmt.Sprintf("网络标准时间：%s (来源：%s)", netTime.Format("2006-01-02 15:04:05.000 (MST)"), timeSource))
 	diff := netTime.Sub(now)
 	diffSec := diff.Seconds()
 	steps = append(steps, fmt.Sprintf("时钟偏差：%+.3f 秒", diffSec))
 
+	admin := hasAdminPrivileges()
 	resynced := false
-	if hasAdminPrivileges() {
+	if admin {
 		_, _ = runCommandOutput(systemBinaryPath("net.exe"), "start", "w32time")
-		cmdOut, cmdErr := runCommandOutput(systemBinaryPath("w32tm.exe"), "/resync", "/force")
+		cmdOut, cmdErr := runCommandOutput(systemBinaryPath("w32tm.exe"), "/resync")
 		if cmdErr == nil {
-			steps = append(steps, "✔ 已通过 Windows 时间服务强制重新对时 (w32tm /resync /force)")
+			steps = append(steps, "Windows 时间服务已完成对时命令，以上为对时前读数。")
 			resynced = true
 		} else {
-			steps = append(steps, "ℹ Windows 对时服务响应："+strings.TrimSpace(stripANSI(cmdOut)))
+			steps = append(steps, fmt.Sprintf("Windows 对时失败：%v %s", cmdErr, strings.TrimSpace(stripANSI(cmdOut))))
 		}
 	} else {
 		steps = append(steps, "ℹ 当前运行于普通用户权限，无法直接修改系统底层时钟（如需强制修改系统时间，请右键以管理员身份运行）。")
 	}
 
-	if mathAbs(diffSec) <= 1.5 || resynced {
-		steps = append(steps, "✔ 状态正常：系统时钟偏差处于安全范围内，TLS 证书握手、VMess/VLESS/Shadowsocks/gRPC 协议可正常通信。")
-	} else {
+	if mathAbs(diffSec) > 1.5 && !resynced {
 		steps = append(steps, fmt.Sprintf("⚠ 警告：时间偏差较大（%+.3f 秒）！VMess 等协议要求时差必须在 90 秒内，建议校准系统时间以防代理节点无法握手建连。", diffSec))
 	}
 
 	return NetworkToolResult{
 		Name:    "系统时间 NTP 校验与对时",
-		Command: "NTP 123 / w32tm /resync /force",
+		Command: "NTP 123 / w32tm /resync",
 		Output:  strings.Join(steps, "\n"),
-		Success: true,
+		Success: resynced || (!admin && mathAbs(diffSec) <= 1.5),
 	}
 }
 
@@ -592,42 +508,26 @@ func queryHttpDate(urlStr string, timeout time.Duration) (time.Time, error) {
 
 func (a *App) repairUwpLoopback() NetworkToolResult {
 	script := `
+$ErrorActionPreference = 'Stop'
 $count = 0
-$keys = Get-ChildItem -Path 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction SilentlyContinue
-if ($keys) {
-  foreach ($k in $keys) {
-    $sid = $k.PSChildName
-    & CheckNetIsolation.exe LoopbackExempt -a -p="$sid" 2>$null | Out-Null
-    $count++
-  }
+$keys = @(Get-ChildItem -Path 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings')
+foreach ($k in $keys) {
+  & "$env:SystemRoot\System32\CheckNetIsolation.exe" LoopbackExempt -a "-p=$($k.PSChildName)" | Out-Null
+  if ($LASTEXITCODE -eq 0) { $count++ }
 }
-Write-Output "SUCCESS:$count"
+Write-Output "$count/$($keys.Count)"
 `
-	out, err := runCommandOutput("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
-	out = strings.TrimSpace(stripANSI(out))
-	count := 0
-	if strings.Contains(out, "SUCCESS:") {
-		parts := strings.Split(out, "SUCCESS:")
-		if len(parts) > 1 {
-			count, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-		}
+	out, err := runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
+	var count, total int
+	if err == nil {
+		_, err = fmt.Sscanf(out, "%d/%d", &count, &total)
 	}
-
-	var steps []string
-	if err == nil || count > 0 {
-		steps = append(steps, fmt.Sprintf("✔ 已成功为 %d 个 Windows UWP / Microsoft Store 应用解除回环隔离限制 (CheckNetIsolation LoopbackExempt)", count))
-		steps = append(steps, "✔ 覆盖应用：微软应用商店、Xbox、Windows Copilot、OneNote、Edge UWP 以及已安装的所有 Modern 应用。")
-		steps = append(steps, "✔ 效果说明：应用已被豁免 AppContainer 网络沙盒，在普通系统代理模式下可直接通过 127.0.0.1 本地端口访问代理网络。")
-	} else {
-		steps = append(steps, "⚠ 执行 UWP 回环解除时出现提示："+out)
+	result := NetworkToolResult{Name: "UWP 应用回环代理免除", Command: "CheckNetIsolation.exe LoopbackExempt -a", Success: true}
+	if err == nil && (total == 0 || count != total) {
+		err = fmt.Errorf("命令成功 %d/%d，请检查应用和权限", count, total)
 	}
-
-	return NetworkToolResult{
-		Name:    "UWP 应用回环代理免除",
-		Command: "CheckNetIsolation.exe LoopbackExempt -a",
-		Output:  strings.Join(steps, "\n"),
-		Success: count > 0 || err == nil,
-	}
+	result.step(fmt.Sprintf("配置 UWP 回环免除（%d 个应用）", total), err)
+	return result
 }
 
 func (a *App) killOccupiedPort() NetworkToolResult {
@@ -672,15 +572,20 @@ func (a *App) killOccupiedPort() NetworkToolResult {
 	}
 	ourGuiPID := os.Getpid()
 
-	killedCount := 0
+	success := true
 	for _, p := range ports {
 		items, err := findTCPPortProcesses("127.0.0.1", p)
-		if err != nil || len(items) == 0 {
+		if err != nil {
+			success = false
+			steps = append(steps, fmt.Sprintf("端口 %d 查询失败：%v", p, err))
+			continue
+		}
+		if len(items) == 0 {
 			steps = append(steps, fmt.Sprintf("✔ 端口 %d：当前无任何进程监听，处于空闲状态。", p))
 			continue
 		}
 		for _, item := range items {
-			if item.PID == ourSingboxPID {
+			if ourSingboxPID > 0 && item.PID == ourSingboxPID {
 				steps = append(steps, fmt.Sprintf("✔ 端口 %d：由当前 SanTian SingBox 内核正在正常监听 (PID=%d)。", p, item.PID))
 				continue
 			}
@@ -690,132 +595,114 @@ func (a *App) killOccupiedPort() NetworkToolResult {
 			}
 			pName := firstNonEmpty(item.Name, "未知程序")
 			killErr := forceKillProcess(item.PID)
-			if killErr == nil {
-				steps = append(steps, fmt.Sprintf("✔ 已强制终止占用端口 %d 的外部冲突进程：%s (PID=%d) 并释放端口！", p, pName, item.PID))
-				killedCount++
+			if killErr == nil && !isWindowsProcessRunning(item.PID) {
+				steps = append(steps, fmt.Sprintf("端口 %d 的占用进程已退出：%s (PID=%d)", p, pName, item.PID))
 			} else {
+				success = false
+				if killErr == nil {
+					killErr = errors.New("进程仍在运行")
+				}
 				steps = append(steps, fmt.Sprintf("⚠ 尝试终止占用端口 %d 的进程 %s (PID=%d) 失败：%v（若为系统保护进程请以管理员身份运行）", p, pName, item.PID, killErr))
 			}
 		}
-	}
-
-	if killedCount == 0 && len(steps) >= len(ports) {
-		steps = append(steps, "💡 本地核心代理端口未发现异常外部占用冲突，系统运行环境正常。")
 	}
 
 	return NetworkToolResult{
 		Name:    "释放被占用的本地代理端口",
 		Command: fmt.Sprintf("检测并释放端口 :%d / :%d 占用", port, mapPort),
 		Output:  strings.Join(steps, "\n"),
-		Success: true,
+		Success: success,
 	}
 }
 
 func (a *App) clearTerminalGitProxy() NetworkToolResult {
-	var steps []string
-
-	// 1. git config --global --unset http.proxy / https.proxy
-	_, _ = runCommandOutput("git", "config", "--global", "--unset", "http.proxy")
-	_, _ = runCommandOutput("git", "config", "--global", "--unset", "https.proxy")
-	steps = append(steps, "✔ Git 全局配置 http.proxy 与 https.proxy 已清除 (git config --global --unset)")
-
-	// 2. PowerShell 清理环境变量
-	clearProxyEnvironmentVariables(true)
-	steps = append(steps, "✔ 用户环境变量 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY 已清理")
-	if hasAdminPrivileges() {
-		steps = append(steps, "✔ 系统全局环境变量已同步清理")
+	result := NetworkToolResult{Name: "清理终端与 Git 代理残留", Command: "git config --global --unset-all 和环境变量回读", Success: true}
+	for _, key := range []string{"http.proxy", "https.proxy"} {
+		_, err := runCommandOutput("git", "config", "--global", "--get-all", key)
+		if err == nil {
+			_, err = runCommandOutput("git", "config", "--global", "--unset-all", key)
+			if err != nil {
+				result.step("清除 Git 全局配置 "+key, err)
+				continue
+			}
+			_, err = runCommandOutput("git", "config", "--global", "--get-all", key)
+			if err == nil {
+				err = errors.New("回读仍存在配置")
+			}
+		}
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			err = nil
+		}
+		result.step("核验 Git 全局配置 "+key+" 已清除", err)
 	}
-	steps = append(steps, "✔ 已广播 WM_SETTINGCHANGE 通知系统终端、VSCode 与 Explorer 刷新环境变量")
-	steps = append(steps, "")
-	steps = append(steps, "💡 提示：已彻底解决因代理关闭或端口改变导致的 git clone、curl、npm、pip “Connection refused” 报错。")
-
-	return NetworkToolResult{
-		Name:    "清理终端与 Git 代理残留",
-		Command: "git config --unset & 清理环境变量 & 广播刷新",
-		Output:  strings.Join(steps, "\n"),
-		Success: true,
+	result.step("清理并核验代理环境变量", clearProxyEnvironmentVariables(true))
+	if !hasAdminPrivileges() {
+		result.Output += "\n当前只处理用户环境变量，未修改系统环境变量。"
 	}
+	result.Output += "\n已打开的终端可能仍使用旧值，请重新打开。"
+	return result
 }
 
 func (a *App) fixFirewallRule() NetworkToolResult {
 	singboxPath := a.toolPath("sing-box")
-	var steps []string
+	result := NetworkToolResult{Name: "Windows 防火墙放行修复", Command: "netsh advfirewall firewall add rule", Success: true}
+	if info, err := os.Stat(singboxPath); err != nil || info.IsDir() {
+		result.step("检查内核路径", errors.New("未找到 sing-box.exe"))
+		return result
+	}
 	netsh := netshExePath()
 
 	// 直接通过参数切片调用 System32\netsh.exe，杜绝 cmd /c 注入
 	_, _ = runCommandOutput(netsh, "advfirewall", "firewall", "delete", "rule", "name=SanTian SingBox")
 	_, _ = runCommandOutput(netsh, "advfirewall", "firewall", "delete", "rule", "name=SanTian GUI")
 
-	inOut, inErr := runCommandOutput(netsh, "advfirewall", "firewall", "add", "rule", "name=SanTian SingBox", "dir=in", "action=allow", "program="+singboxPath, "enable=yes", "profile=any")
-	outOut, outErr := runCommandOutput(netsh, "advfirewall", "firewall", "add", "rule", "name=SanTian SingBox", "dir=out", "action=allow", "program="+singboxPath, "enable=yes", "profile=any")
-
-	if inErr == nil && outErr == nil {
-		steps = append(steps, "✔ 已成功为 sing-box 内核建立入站允许防火墙规则 (SanTian SingBox)")
-		steps = append(steps, "✔ 已成功为 sing-box 内核建立出站允许防火墙规则 (SanTian SingBox)")
-	} else {
-		steps = append(steps, fmt.Sprintf("⚠ 防火墙规则创建提示：%s %s", strings.TrimSpace(stripANSI(inOut)), strings.TrimSpace(stripANSI(outOut))))
+	add := func(name, direction, path string) error {
+		_, err := runCommandOutput(netsh, "advfirewall", "firewall", "add", "rule", "name="+name, "dir="+direction, "action=allow", "program="+path, "enable=yes", "profile=any")
+		return err
 	}
-
-	if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
-		_, _ = runCommandOutput(netsh, "advfirewall", "firewall", "add", "rule", "name=SanTian GUI", "dir=in", "action=allow", "program="+exePath, "enable=yes", "profile=any")
-		steps = append(steps, "✔ 已成功为主客户端界面程序添加防火墙入站允许规则 (SanTian GUI)")
+	result.step("添加内核入站规则", add("SanTian SingBox", "in", singboxPath))
+	result.step("添加内核出站规则", add("SanTian SingBox", "out", singboxPath))
+	exePath, err := os.Executable()
+	if err == nil {
+		err = add("SanTian GUI", "in", exePath)
 	}
-
-	steps = append(steps, "✔ 规则属性已设为全部网络配置文件生效 (专用网络、公用网络、域网络全部放行)。")
-	steps = append(steps, "✔ 消除 Windows Defender 防火墙拦截导致的本地回环阻断、局域网连接超时及 TUN 流量丢包。")
-
-	return NetworkToolResult{
-		Name:    "Windows 防火墙放行修复",
-		Command: "netsh advfirewall firewall add rule (SanTian SingBox / SanTian GUI)",
-		Output:  strings.Join(steps, "\n"),
-		Success: inErr == nil && outErr == nil,
-	}
+	result.step("添加客户端入站规则", err)
+	return result
 }
 
 func (a *App) toggleIpv6Tool() NetworkToolResult {
 	checkScript := `
-$adapters = Get-NetAdapterBinding -ComponentId ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*Wintun*" -and $_.Name -notlike "*SanTian*" }
+$ErrorActionPreference = 'Stop'
+$adapters = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 | Where-Object { $_.Name -notlike "*Wintun*" -and $_.Name -notlike "*SanTian*" })
+if (!$adapters.Count) { exit 2 }
 $enabled = @($adapters | Where-Object { $_.Enabled -eq $true })
-if ($enabled.Count -gt 0) {
-  $adapters | ForEach-Object { Disable-NetAdapterBinding -Name $_.Name -ComponentId ms_tcpip6 -ErrorAction SilentlyContinue }
-  Write-Output ("DISABLED:" + $enabled.Count)
-} else {
-  $adapters | ForEach-Object { Enable-NetAdapterBinding -Name $_.Name -ComponentId ms_tcpip6 -ErrorAction SilentlyContinue }
-  Write-Output ("ENABLED:" + $adapters.Count)
+$target = ($enabled.Count -eq 0)
+foreach ($adapter in $adapters) {
+  if ($adapter.Enabled -eq $target) { continue }
+  if ($target) { Enable-NetAdapterBinding -InputObject $adapter }
+  else { Disable-NetAdapterBinding -InputObject $adapter }
 }
+$after = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 | Where-Object { $_.Name -in $adapters.Name -and $_.Enabled -eq $target })
+if ($after.Count -ne $adapters.Count) { exit 3 }
+if ($target) { Write-Output 'ENABLED' } else { Write-Output 'DISABLED' }
 `
-	out, err := runCommandOutput("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", checkScript)
-	out = strings.TrimSpace(stripANSI(out))
-	_, _ = runCommandOutput("cmd", "/d", "/c", "chcp 65001>nul & ipconfig /flushdns")
-
-	var steps []string
-	if strings.Contains(out, "DISABLED:") {
-		count := strings.TrimPrefix(out, "DISABLED:")
-		steps = append(steps, fmt.Sprintf("✔ 已成功为 %s 个系统网络适配器禁用 IPv6 协议绑定 (Disable-NetAdapterBinding)。", count))
-		steps = append(steps, "✔ 修复作用：")
-		steps = append(steps, "  1. 彻底解决海外流量通过 IPv6 绕过代理直连造成的网页打不开或 DNS 泄露；")
-		steps = append(steps, "  2. 消除双栈网络下因部分节点不支持 IPv6 导致的 Happy Eyeballs 首包 300ms~3s 等待卡顿；")
-		steps = append(steps, "  3. 系统 DNS 缓存已自动刷新完成。")
-		steps = append(steps, "💡 若需重新开启，再次点击此工具即可一键恢复启用。")
-	} else if strings.Contains(out, "ENABLED:") {
-		count := strings.TrimPrefix(out, "ENABLED:")
-		steps = append(steps, fmt.Sprintf("✔ 已成功为 %s 个系统网络适配器重新启用 IPv6 协议绑定 (Enable-NetAdapterBinding)。", count))
-		steps = append(steps, "✔ 系统已恢复原生 IPv4 / IPv6 双栈网络访问能力。")
-		steps = append(steps, "✔ 系统 DNS 缓存已自动刷新完成。")
-	} else {
-		if err != nil {
-			steps = append(steps, "⚠ 操作失败："+err.Error())
-		} else {
-			steps = append(steps, "ℹ 操作输出："+out)
-		}
+	out, err := runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", checkScript)
+	result := NetworkToolResult{Name: "IPv6 诊断与一键开关", Command: "切换并回读 IPv6 网卡绑定", Success: true}
+	if err == nil && out != "ENABLED" && out != "DISABLED" {
+		err = errors.New("未收到网卡绑定确认")
 	}
-
-	return NetworkToolResult{
-		Name:    "IPv6 诊断与一键开关",
-		Command: "Get-NetAdapterBinding -ComponentId ms_tcpip6 & Toggle",
-		Output:  strings.Join(steps, "\n"),
-		Success: err == nil,
+	if err != nil {
+		result.step("切换或复查 IPv6 绑定", err)
+		return result
 	}
+	state := "禁用"
+	if out == "ENABLED" {
+		state = "启用"
+	}
+	result.step("已核验 IPv6 绑定状态："+state, nil)
+	result.step("刷新 Windows DNS 缓存", flushSystemDNS())
+	clearTestDNSCache()
+	return result
 }
 
 func (a *App) runNetworkToolCommand(name string, command string, successText string) NetworkToolResult {

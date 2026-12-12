@@ -124,6 +124,14 @@ func TestFilterAndRankCandidatesForAutoFailover_HistoricalSorting(t *testing.T) 
 			t.Errorf("candidate at index %d: expected %s, got %s", i, expID, candidates[i].ID)
 		}
 	}
+	nodes[0].Address, nodes[0].Port = "entry.example", 443
+	nodes[1].Address = "other.example"
+	nodes[2].Address, nodes[2].Port = "entry.example", 8443
+	nodes[3].Address, nodes[3].Port = "ENTRY.EXAMPLE.", 443
+	candidates, _, _, err = filterAndRankCandidatesForAutoFailover(nodes[:4], groups, "curr")
+	if err != nil || len(candidates) != 3 || candidates[0].ID != "n_high" || candidates[1].ID != "n_failed" {
+		t.Fatal("独立入口应优先于同域名不同端口，完全相同的入口排在最后")
+	}
 }
 
 func TestFilterAndRankCandidatesForAutoFailover_DefaultGroupNormalization(t *testing.T) {

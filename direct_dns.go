@@ -1,11 +1,55 @@
 package main
 
 import (
+	"context"
 	"net"
 	"strings"
 	"sync"
 	"time"
 )
+
+func nodeServerHost(node Node) string {
+	host := strings.ToLower(strings.TrimSpace(stringFromAny(node.Outbound["server"])))
+	if host == "" {
+		host = strings.ToLower(strings.TrimSpace(node.Address))
+	}
+	if strings.Contains(host, ":") {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	return strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+}
+
+func probeDirectUDPDNS(server string) (time.Duration, bool) {
+	return probeDirectDNSHost(server, "www.microsoft.com")
+}
+
+func probeDirectDNSHost(server, host string) (time.Duration, bool) {
+	ip := net.ParseIP(server)
+	if ip == nil || host == "" {
+		return 0, false
+	}
+	start := time.Now()
+	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dialer := newDirectPhysicalUDPDialerForTarget(ip, 800*time.Millisecond)
+		if strings.HasPrefix(network, "tcp") {
+			dialer = newDirectPhysicalDialerForTarget(ip, 800*time.Millisecond)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(server, "53"))
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ips, err := resolver.LookupIP(ctx, "ip", host+".")
+	if err == nil {
+		for _, addr := range ips {
+			if addr.IsGlobalUnicast() && !isTunSubnetIP(addr) {
+				return time.Since(start), true
+			}
+		}
+	}
+	return 0, false
+}
 
 var directDNSFallbackCandidates = []string{"223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8", "9.9.9.9"}
 
@@ -32,8 +76,9 @@ type directDNSCacheEntry struct {
 }
 
 var (
-	directDNSCacheMu sync.Mutex
-	directDNSCache   directDNSCacheEntry
+	directDNSCacheMu    sync.Mutex
+	directDNSCache      directDNSCacheEntry
+	directDNSGeneration uint64
 
 	timeNowFunc                = time.Now
 	getDefaultRouteIfIndexFunc = func() uint32 {
@@ -46,6 +91,7 @@ var (
 
 func invalidateDirectDNSCache() {
 	directDNSCacheMu.Lock()
+	directDNSGeneration++
 	directDNSCache = directDNSCacheEntry{}
 	directDNSCacheMu.Unlock()
 }
@@ -224,6 +270,7 @@ func resolveDirectDNSWithConfig(
 		directDNSCacheMu.Unlock()
 		return srv, src
 	}
+	generation := directDNSGeneration
 	directDNSCacheMu.Unlock()
 
 	var primary, secondary []string
@@ -234,11 +281,14 @@ func resolveDirectDNSWithConfig(
 
 	if src != "default" {
 		directDNSCacheMu.Lock()
-		directDNSCache = directDNSCacheEntry{
-			ifIndex:   currentIfIndex,
-			server:    srv,
-			source:    src,
-			expiresAt: now.Add(60 * time.Second),
+		// 清理前发起的探测不能重新写入旧网络的 DNS。
+		if generation == directDNSGeneration {
+			directDNSCache = directDNSCacheEntry{
+				ifIndex:   currentIfIndex,
+				server:    srv,
+				source:    src,
+				expiresAt: now.Add(60 * time.Second),
+			}
 		}
 		directDNSCacheMu.Unlock()
 	}
@@ -304,7 +354,7 @@ func decideDirectDNSAction(running string, runningReachable bool, resolved strin
 }
 
 const (
-	// 当前直连 DNS 连续探测失败多少次（每 30 秒一次）才触发重新选择。
+	// 常规巡检每 30 秒一次，代理双路持续失败时提前复核。
 	// 路由器 DNS 偶尔丢一个 UDP 包是正常现象，阈值不能太低。
 	directDNSFailThreshold = 3
 	// 因直连 DNS 触发的内核重启，每小时最多次数；超过后暂停自动切换，
@@ -327,6 +377,7 @@ type directDNSHealthChecker struct {
 	// Dependencies:
 	getFingerprint  func() networkFingerprint
 	probeDNS        func(server string) (time.Duration, bool)
+	probeHost       func(server, host string) (time.Duration, bool)
 	invalidateCache func()
 	resolvePlan     func() (server string, source string)
 	restart         func(server string) error
@@ -349,11 +400,8 @@ func newDirectDNSHealthChecker(a *App) *directDNSHealthChecker {
 		app:             a,
 		getFingerprint:  currentNetworkFingerprintFunc,
 		probeDNS:        probeDirectUDPDNSFunc,
+		probeHost:       probeDirectDNSHost,
 		invalidateCache: invalidateDirectDNSCache,
-		resolvePlan: func() (string, string) {
-			plan := resolveDirectDNSPlanFunc(a.logger)
-			return plan.Direct.Server, plan.DirectSource
-		},
 		restart: a.restartForDirectDNS,
 		runningDNS: func() string {
 			if a == nil || a.manager == nil {
@@ -478,13 +526,21 @@ func (c *directDNSHealthChecker) logNoRestartThrottled(reason string, now time.T
 func (c *directDNSHealthChecker) CheckHealth() bool {
 	var epoch uint64
 	var pid int
-	var selected string
+	var selected, domain string
+	var outage bool
 	if a := c.app; a != nil {
 		epoch = a.operationEpoch.Load()
 		pid = a.manager.CurrentPID()
-		selected, _ = a.store.TrafficTarget()
+		selected, domain = a.store.selectedDNSHost()
 		if pid == 0 || selected == "" {
 			return false
+		}
+		outage = a.recentOutage()
+	}
+	probe := c.probeDNS
+	if domain != "" && c.probeHost != nil {
+		probe = func(server string) (time.Duration, bool) {
+			return c.probeHost(server, domain)
 		}
 	}
 	c.mu.Lock()
@@ -531,7 +587,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		interval = 3
 	}
 	c.directDNSCycleCount++
-	runPeriodicProbe := (c.directDNSCycleCount >= interval)
+	runPeriodicProbe := c.directDNSCycleCount >= interval || outage
 	if runPeriodicProbe {
 		c.directDNSCycleCount = 0
 	}
@@ -553,15 +609,15 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 
 	periodicProbeRan := false
 	periodicProbeOK := false
-	if runPeriodicProbe && !paused && running != "" && c.probeDNS != nil {
+	if runPeriodicProbe && !paused && running != "" && probe != nil {
 		periodicProbeRan = true
-		_, periodicProbeOK = c.probeDNS(running)
+		_, periodicProbeOK = probe(running)
 		c.mu.Lock()
 		if periodicProbeOK {
 			c.directDNSFailCount = 0
 		} else {
 			c.directDNSFailCount++
-			if c.directDNSFailCount >= directDNSFailThreshold {
+			if outage || c.directDNSFailCount >= directDNSFailThreshold {
 				c.directDNSFailCount = 0
 				shouldReselect = true
 			}
@@ -577,8 +633,8 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	runningReachable := false
 	if periodicProbeRan && !periodicProbeOK {
 		runningReachable = false
-	} else if running != "" && c.probeDNS != nil {
-		_, runningReachable = c.probeDNS(running)
+	} else if running != "" && probe != nil {
+		_, runningReachable = probe(running)
 	}
 
 	// 当前直连 DNS 仍然可用：直接保持，不重新测速、不重启。
@@ -590,6 +646,16 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		return false
 	}
 
+	// 不因单个域名解析失败打断已有连接，也不向公共候选广播节点域名。
+	if a := c.app; a != nil {
+		if domain == "" || !outage || epoch != a.operationEpoch.Load() || !a.recoveryInProgress.CompareAndSwap(false, true) {
+			return false
+		}
+		defer a.recoveryInProgress.Store(false)
+		if c.logInfo != nil {
+			c.logInfo("出网连续失败且节点域名解析异常，正在复核直连 DNS")
+		}
+	}
 	if c.invalidateCache != nil {
 		c.invalidateCache()
 	}
@@ -598,6 +664,14 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	var resolvedSource string
 	if c.resolvePlan != nil {
 		resolved, resolvedSource = c.resolvePlan()
+	} else if domain != "" && c.probeDNS != nil {
+		primary, secondary := detectPhysicalDNSServersFunc()
+		resolved, resolvedSource = chooseDirectDNS(primary, secondary, directDNSFallbackCandidates, func(server string) (time.Duration, bool) {
+			if server == running {
+				return 0, false
+			}
+			return c.probeDNS(server)
+		}, 1200*time.Millisecond)
 	}
 
 	action := decideDirectDNSAction(running, runningReachable, resolved, resolvedSource)
@@ -639,10 +713,18 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 
 	// 复测不占操作锁，避免 DNS 超时阻塞手动停止或切换。
 	if a := c.app; a != nil {
-		if epoch != a.operationEpoch.Load() || c.probeDNS == nil || running == "" {
+		if epoch != a.operationEpoch.Load() || !a.recentOutage() || probe == nil || running == "" {
 			return false
 		}
-		if _, ok := c.probeDNS(running); ok {
+		if _, ok := probe(resolved); !ok {
+			c.logNoRestartThrottled("候选 DNS 未能解析当前目标", now)
+			return false
+		}
+		if _, ok := probe(running); ok {
+			return false
+		}
+		settings, _ := a.store.settingsAndNodeName()
+		if epoch != a.operationEpoch.Load() || !a.manager.probeProxyPath(a.ctx, settings, 3*time.Second).outboundFailed() {
 			return false
 		}
 	}
@@ -670,9 +752,9 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		if !shouldRunProxy(settings) || c.getFingerprint() != currentFP {
 			return false
 		}
-		id, _ := a.store.TrafficTarget()
-		if a.isQuitting() || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
-			selected != id || running != a.manager.RunningDirectDNS() {
+		id, host := a.store.selectedDNSHost()
+		if a.isQuitting() || !a.recentOutage() || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
+			selected != id || domain != host || running != a.manager.RunningDirectDNS() {
 			return false
 		}
 		a.cancelBackgroundChecks()

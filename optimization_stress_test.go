@@ -539,6 +539,75 @@ func TestMultiStreamSpeedtestExcludesHandshakeLatency(t *testing.T) {
 	t.Logf("multi-stream localhost speedtest (with 250ms TTFB): download=%.2f Mbps, upload=%.2f Mbps", dlMbps, ulMbps)
 }
 
+func TestSpeedUploadSharedLimitAndAcknowledgement(t *testing.T) {
+	const limit = 20_000_000
+	var link sync.Mutex
+	var received atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		// 四路请求共用 300 Mbps 链路，先收进缓冲区，传完才确认。
+		link.Lock()
+		time.Sleep(time.Duration(n * 8 * int64(time.Second) / 300_000_000))
+		received.Add(n)
+		link.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	speed, err := measureMultiStreamUpload(srv.Client(), srv.URL, 3*time.Second, limit, func(rate float64) {
+		if rate > 301 {
+			t.Errorf("进度超过链路上限：%.2f Mbps", rate)
+		}
+	})
+	if err != nil || received.Load() != limit || speed < 150 || speed > 301 {
+		t.Fatalf("实际接收 %d 字节，速度 %.2f Mbps，错误 %v", received.Load(), speed, err)
+	}
+	t.Logf("模拟 300 Mbps 上行，实测 %.2f Mbps，共 %d 字节", speed, received.Load())
+}
+
+func TestSpeedDownloadSharedLimit(t *testing.T) {
+	const limit = 20_000_000
+	var link sync.Mutex
+	chunk := make([]byte, 250_000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for r.Context().Err() == nil {
+			link.Lock()
+			time.Sleep(10 * time.Millisecond)
+			_, err := w.Write(chunk)
+			link.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	speed, err := measureMultiStreamDownload(srv.Client(), srv.URL, 3*time.Second, limit, nil)
+	if err != nil || speed < 90 || speed > 205 {
+		t.Fatalf("下载速度异常：%.2f Mbps，错误 %v", speed, err)
+	}
+	t.Logf("模拟 200 Mbps 下行，实测 %.2f Mbps", speed)
+}
+
+func TestSpeedRejectsUnconfirmedTransfers(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusFound, http.StatusOK} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if status == http.StatusOK {
+				time.Sleep(150 * time.Millisecond)
+			}
+			w.WriteHeader(status)
+		}))
+		speed, err := measureMultiStreamUpload(srv.Client(), srv.URL, 80*time.Millisecond, 512_000, nil)
+		srv.Close()
+		if err == nil || speed != 0 {
+			t.Fatalf("状态 %d：失败或超时的上传不应计速：%.2f Mbps", status, speed)
+		}
+	}
+}
+
 func TestEnsureCacheDBSelectedTagAndSyncSelectedDefault(t *testing.T) {
 	dir := t.TempDir()
 	cachePath := filepath.Join(dir, "cache.db")

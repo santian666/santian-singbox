@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -164,6 +165,31 @@ func (s *Store) settingsAndNodeName() (Settings, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return cloneSettings(s.state.Settings), selectedNodeLogName(s.state.Nodes, s.state.SelectedID)
+}
+
+// 常规自检只读取当前节点，真正需要切换时才复制全部节点和分组。
+func (s *Store) healthSnapshot() PersistState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := PersistState{SelectedID: s.state.SelectedID, Settings: cloneSettings(s.state.Settings)}
+	if node, ok := findSelectedNode(s.state.Nodes, state.SelectedID); ok {
+		node.Outbound = cloneMap(node.Outbound)
+		state.Nodes = []Node{node}
+	}
+	return state
+}
+
+func (s *Store) selectedDNSHost() (string, string) {
+	state := s.healthSnapshot()
+	if len(state.Nodes) == 0 {
+		return "", ""
+	}
+	host := nodeServerHost(state.Nodes[0])
+	if net.ParseIP(host) != nil || !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home.arpa") {
+		return state.SelectedID, ""
+	}
+	return state.SelectedID, host
 }
 
 func (s *Store) TrafficTarget() (string, string) {

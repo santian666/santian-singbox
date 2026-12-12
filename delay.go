@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,8 +58,6 @@ const speedTestRequestExtraTimeout = 6 * time.Second
 const speedProgressInterval = 500 * time.Millisecond
 
 const speedTestStreams = 4
-
-const speedTestWarmupDuration = 300 * time.Millisecond
 
 type delayTestResult struct {
 	delay int
@@ -263,27 +262,35 @@ func (m *SingBoxManager) testNodeDelayViaClashAPIContext(ctx context.Context, ta
 	if timeout <= 0 {
 		timeout = delayTestTimeout
 	}
-	targets := []string{"https://cp.cloudflare.com/generate_204", "https://www.google.com/generate_204"}
+	targets := tunConnectivityProbeURLs[:2]
 	if strings.TrimSpace(testURL) != "" {
 		targets = []string{strings.TrimSpace(testURL)}
 	}
-	timeoutMS := int(timeout.Milliseconds())
-	if timeoutMS <= 0 {
-		timeoutMS = 3000
-	}
+	// 两个目标共用截止时间，首站异常不能让整批测速耗时翻倍。
+	ctx, cancel := context.WithTimeout(ctx, timeout+1200*time.Millisecond)
+	defer cancel()
 	escapedTag := url.PathEscape(strings.ReplaceAll(tag, "/", "%2F"))
 	var lastErr error
-	for _, target := range targets {
+	for i, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
+		end, _ := ctx.Deadline()
+		budget := time.Until(end)
+		if i+1 < len(targets) {
+			budget = min(timeout+200*time.Millisecond, budget*2/3)
+		}
+		if budget <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		timeoutMS := max(1, min(timeout, budget*9/10).Milliseconds())
 		apiURL := fmt.Sprintf("http://%s/proxies/%s/delay?url=%s&timeout=%d",
 			clashAPIAddress,
 			escapedTag,
 			url.QueryEscape(target),
 			timeoutMS,
 		)
-		client := http.Client{Transport: clashAPIHTTPTransport, Timeout: timeout + 1200*time.Millisecond}
+		client := http.Client{Transport: clashAPIHTTPTransport, Timeout: budget}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 		if err != nil {
 			lastErr = err
@@ -303,38 +310,35 @@ func (m *SingBoxManager) testNodeDelayViaClashAPIContext(ctx context.Context, ta
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return 0, fmt.Errorf("Clash API 延迟测试返回 HTTP %d", resp.StatusCode)
+		}
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		var res struct {
-			Delay   int    `json:"delay"`
+			Delay   *int   `json:"delay"`
 			Message string `json:"message"`
 		}
 		if err := json.Unmarshal(data, &res); err != nil {
 			lastErr = fmt.Errorf("解析 Clash API 延迟响应失败：%w", err)
 			continue
 		}
-		if resp.StatusCode != http.StatusOK || (res.Message != "" && res.Delay == 0) {
+		if resp.StatusCode != http.StatusOK || res.Delay == nil || *res.Delay < 0 || (res.Message != "" && *res.Delay == 0) {
 			if res.Message != "" {
 				lastErr = errors.New(res.Message)
+			} else if resp.StatusCode == http.StatusOK {
+				lastErr = errors.New("Clash API 未返回有效延迟")
 			} else {
 				lastErr = fmt.Errorf("Clash API 延迟测试返回 HTTP %d", resp.StatusCode)
 			}
 			if isClashAPINotFoundError(lastErr) {
 				return 0, lastErr
 			}
-			msg := strings.ToLower(lastErr.Error())
-			// 若为节点超时、连接被拒或握手异常，说明出站节点本身断连，无需等待后续测试目标，直接退出
-			if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline") || strings.Contains(msg, "refused") || strings.Contains(msg, "reset") || strings.Contains(msg, "handshake") || strings.Contains(msg, "delay test") {
-				return 0, lastErr
-			}
 			continue
 		}
-		if res.Delay <= 0 {
-			res.Delay = 1
-		}
-		return res.Delay, nil
+		return max(1, *res.Delay), nil
 	}
 	if lastErr != nil {
 		return 0, lastErr
@@ -690,8 +694,10 @@ func resolveTCPPingAddress(address string) (string, error) {
 	call.ip = resolved
 	call.err = err
 
-	// 2. 解析成功后写入缓存（带过期清理与 2048 条上限，防止内存无界增长）
-	if err == nil && resolved != "" {
+	// 清缓存前启动的查询只通知原等待者，不回填旧结果。
+	tcpPingResolveState.Lock()
+	current := tcpPingResolveState.calls[key] == call
+	if current && err == nil && resolved != "" {
 		now := time.Now()
 		tcpPingDNSCache.Lock()
 		if len(tcpPingDNSCache.items) >= 2048 {
@@ -711,11 +717,22 @@ func resolveTCPPingAddress(address string) (string, error) {
 		tcpPingDNSCache.Unlock()
 	}
 
-	tcpPingResolveState.Lock()
-	delete(tcpPingResolveState.calls, key)
+	if current {
+		delete(tcpPingResolveState.calls, key)
+	}
 	close(call.done)
 	tcpPingResolveState.Unlock()
 	return call.ip, call.err
+}
+
+func clearTestDNSCache() {
+	tcpPingResolveState.Lock()
+	clear(tcpPingResolveState.calls)
+	tcpPingDNSCache.Lock()
+	clear(tcpPingDNSCache.items)
+	tcpPingDNSCache.Unlock()
+	tcpPingResolveState.Unlock()
+	invalidateDirectDNSCache()
 }
 
 func preferredTCPPingIP(addresses []net.IPAddr) (string, error) {
@@ -1445,67 +1462,43 @@ func testUpload(client *http.Client, config speedTestConfig, sample speedSampleF
 }
 
 type multiStreamSpeedMeter struct {
-	duration    time.Duration
-	maxBytes    int64
-	startOnce   sync.Once
-	closeOnce   sync.Once
-	timerMu     sync.Mutex
-	timer       *time.Timer
-	startNano   int64
-	lastNano    int64
-	totalBytes  int64
-	warmupBytes int64
-	deadlineCh  chan struct{}
-	sample      speedSampleFunc
+	mu         sync.Mutex
+	start      time.Time
+	timer      *time.Timer
+	duration   time.Duration
+	maxBytes   int64
+	totalBytes int64
+	cancel     context.CancelFunc
 }
 
-func newMultiStreamSpeedMeter(duration time.Duration, maxBytes int64, sample speedSampleFunc) *multiStreamSpeedMeter {
-	return &multiStreamSpeedMeter{
-		duration:   duration,
-		maxBytes:   maxBytes,
-		deadlineCh: make(chan struct{}),
-		sample:     sample,
+func (m *multiStreamSpeedMeter) begin() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.start.IsZero() && m.cancel != nil {
+		m.start = time.Now()
+		m.timer = time.AfterFunc(m.duration, m.cancel)
 	}
-}
-
-func (m *multiStreamSpeedMeter) closeDeadline() {
-	m.closeOnce.Do(func() {
-		close(m.deadlineCh)
-	})
 }
 
 func (m *multiStreamSpeedMeter) stop() {
-	m.timerMu.Lock()
-	t := m.timer
-	m.timer = nil
-	m.timerMu.Unlock()
-	if t != nil {
-		t.Stop()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.timer != nil {
+		m.timer.Stop()
 	}
-	m.closeDeadline()
+	m.cancel()
+	m.cancel = nil
 }
 
 func (m *multiStreamSpeedMeter) record(n int64) {
-	if n <= 0 {
-		return
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.maxBytes > 0 {
+		n = min(n, m.maxBytes-m.totalBytes)
 	}
-	now := time.Now()
-	nowNano := now.UnixNano()
-	m.startOnce.Do(func() {
-		atomic.StoreInt64(&m.startNano, nowNano)
-		t := time.AfterFunc(m.duration, m.closeDeadline)
-		m.timerMu.Lock()
-		m.timer = t
-		m.timerMu.Unlock()
-	})
-	atomic.StoreInt64(&m.lastNano, nowNano)
-	total := atomic.AddInt64(&m.totalBytes, n)
-	start := atomic.LoadInt64(&m.startNano)
-	if start > 0 && nowNano-start < int64(speedTestWarmupDuration) {
-		atomic.AddInt64(&m.warmupBytes, n)
-	}
-	if m.maxBytes > 0 && total >= m.maxBytes {
-		m.closeDeadline()
+	m.totalBytes += n
+	if m.maxBytes > 0 && m.totalBytes >= m.maxBytes {
+		m.cancel()
 	}
 }
 
@@ -1529,45 +1522,34 @@ func cloneSpeedTestWorkerClient(base *http.Client) (*http.Client, func()) {
 }
 
 func (m *multiStreamSpeedMeter) currentMbps() float64 {
-	start := atomic.LoadInt64(&m.startNano)
-	last := atomic.LoadInt64(&m.lastNano)
-	total := atomic.LoadInt64(&m.totalBytes)
-	if start <= 0 || last <= start || total <= 0 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.start.IsZero() {
 		return 0
 	}
-	elapsed := time.Duration(last - start)
-	if elapsed >= 900*time.Millisecond {
-		steadyElapsed := elapsed - speedTestWarmupDuration
-		steadyBytes := total - atomic.LoadInt64(&m.warmupBytes)
-		if steadyElapsed > 0 && steadyBytes > 0 {
-			return mbpsFromBytes(steadyBytes, steadyElapsed)
-		}
-	}
-	return mbpsFromBytes(total, elapsed)
+	return mbpsFromBytes(m.totalBytes, time.Since(m.start))
 }
 
 func measureMultiStreamDownload(client *http.Client, target string, duration time.Duration, totalLimit int64, sample speedSampleFunc) (float64, error) {
-	// Overall context includes handshake grace period so TTFB does not eat into transfer duration.
-	overallCtx, overallCancel := context.WithTimeout(context.Background(), duration+speedTestRequestExtraTimeout)
-	defer overallCancel()
+	return measureMultiStream(client, target, duration, totalLimit, sample, false)
+}
 
-	meter := newMultiStreamSpeedMeter(duration, totalLimit, sample)
-	defer meter.stop()
-	var stopOnce sync.Once
-	stopTransfer := func() {
-		stopOnce.Do(func() {
-			overallCancel()
-		})
-	}
+func measureMultiStreamUpload(client *http.Client, target string, duration time.Duration, totalLimit int64, sample speedSampleFunc) (float64, error) {
+	return measureMultiStream(client, target, duration, totalLimit, sample, true)
+}
 
-	// Cancel overall context once transfer duration elapses after first byte.
-	go func() {
-		select {
-		case <-meter.deadlineCh:
-			stopTransfer()
-		case <-overallCtx.Done():
+func measureMultiStream(client *http.Client, target string, duration time.Duration, totalLimit int64, sample speedSampleFunc, upload bool) (float64, error) {
+	var payload []byte
+	if upload {
+		payload = make([]byte, 2_000_000)
+		if _, err := rand.Read(payload); err != nil {
+			return 0, err
 		}
-	}()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), duration+speedTestRequestExtraTimeout)
+	defer cancel()
+	meter := &multiStreamSpeedMeter{duration: duration, maxBytes: totalLimit, cancel: cancel}
+	var reserved atomic.Int64
 
 	var tickerDone chan struct{}
 	if sample != nil {
@@ -1578,7 +1560,7 @@ func measureMultiStreamDownload(client *http.Client, target string, duration tim
 			defer ticker.Stop()
 			for {
 				select {
-				case <-overallCtx.Done():
+				case <-ctx.Done():
 					return
 				case <-ticker.C:
 					if mbps := meter.currentMbps(); mbps > 0 {
@@ -1590,7 +1572,7 @@ func measureMultiStreamDownload(client *http.Client, target string, duration tim
 	}
 
 	var wg sync.WaitGroup
-	var errMu sync.Mutex
+	var errOnce sync.Once
 	var firstErr error
 	for i := 0; i < speedTestStreams; i++ {
 		wg.Add(1)
@@ -1598,205 +1580,134 @@ func measureMultiStreamDownload(client *http.Client, target string, duration tim
 			defer wg.Done()
 			workerClient, cleanup := cloneSpeedTestWorkerClient(client)
 			defer cleanup()
+			workerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			buf := make([]byte, 64*1024)
-			for {
-				if overallCtx.Err() != nil {
-					return
-				}
-				if totalLimit > 0 && atomic.LoadInt64(&meter.totalBytes) >= totalLimit {
-					stopTransfer()
-					return
-				}
-				req, err := http.NewRequestWithContext(overallCtx, http.MethodGet, target, nil)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-				req.Header.Set("User-Agent", stealthBrowserUserAgent)
-				resp, err := workerClient.Do(req)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil && overallCtx.Err() == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-				if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-					resp.Body.Close()
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("测速地址返回状态：%d", resp.StatusCode)
-					}
-					errMu.Unlock()
-					return
-				}
-				for {
-					n, readErr := resp.Body.Read(buf)
-					if n > 0 {
-						meter.record(int64(n))
-						if totalLimit > 0 && atomic.LoadInt64(&meter.totalBytes) >= totalLimit {
-							stopTransfer()
-							break
+			// 慢速线路从小块开始，避免整个计时窗口都等不到第一次确认。
+			chunk := int64(128_000)
+			for ctx.Err() == nil {
+				var err error
+				if upload {
+					size := chunk
+					if totalLimit > 0 {
+						offset := reserved.Add(size) - size
+						size = min(size, totalLimit-offset)
+						if size <= 0 {
+							return
 						}
 					}
-					if readErr != nil {
-						break
-					}
+					err = meter.upload(ctx, workerClient, target, payload[:size])
+					chunk = min(chunk*4, int64(len(payload)))
+				} else {
+					err = meter.download(ctx, workerClient, target, buf)
 				}
-				resp.Body.Close()
+				if err != nil {
+					if ctx.Err() == nil {
+						errOnce.Do(func() { firstErr = err })
+					}
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
-	stopTransfer()
+	meter.stop()
 	if tickerDone != nil {
 		<-tickerDone
 	}
 
-	if mbps := meter.currentMbps(); mbps > 0 {
-		return mbps, nil
-	}
 	if firstErr != nil {
 		return 0, firstErr
+	}
+	if mbps := meter.currentMbps(); mbps > 0 {
+		return mbps, nil
 	}
 	return 0, errors.New("测速未收到有效数据")
 }
 
-func measureMultiStreamUpload(client *http.Client, target string, duration time.Duration, totalLimit int64, sample speedSampleFunc) (float64, error) {
-	overallCtx, overallCancel := context.WithTimeout(context.Background(), duration+speedTestRequestExtraTimeout)
-	defer overallCancel()
-
-	chunkSize := 2 * 1000 * 1000
-	if totalLimit >= 100*1000*1000 {
-		chunkSize = 4 * 1000 * 1000
+func (m *multiStreamSpeedMeter) download(ctx context.Context, client *http.Client, target string, buf []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return err
 	}
-	payload := make([]byte, chunkSize)
-
-	meter := newMultiStreamSpeedMeter(duration, totalLimit, sample)
-	defer meter.stop()
-	var stopOnce sync.Once
-	stopTransfer := func() {
-		stopOnce.Do(func() {
-			overallCancel()
-		})
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
 	}
-	go func() {
-		select {
-		case <-meter.deadlineCh:
-			stopTransfer()
-		case <-overallCtx.Done():
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		return fmt.Errorf("下载测速响应无效：HTTP %d", resp.StatusCode)
+	}
+	started := false
+	for ctx.Err() == nil {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if !started {
+				m.begin()
+				started = true
+			}
+			m.record(int64(n))
 		}
-	}()
-
-	var tickerDone chan struct{}
-	if sample != nil {
-		tickerDone = make(chan struct{})
-		go func() {
-			defer close(tickerDone)
-			ticker := time.NewTicker(speedProgressInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-overallCtx.Done():
-					return
-				case <-ticker.C:
-					if mbps := meter.currentMbps(); mbps > 0 {
-						sample(mbps)
-					}
-				}
+		if readErr == io.EOF {
+			if !started {
+				return errors.New("下载测速响应为空")
 			}
-		}()
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
+	return ctx.Err()
+}
 
-	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var firstErr error
-	for i := 0; i < speedTestStreams; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			workerClient, cleanup := cloneSpeedTestWorkerClient(client)
-			defer cleanup()
-			for {
-				if overallCtx.Err() != nil {
-					return
-				}
-				if totalLimit > 0 && atomic.LoadInt64(&meter.totalBytes) >= totalLimit {
-					stopTransfer()
-					return
-				}
-				reader := &meteredSliceReader{data: payload, meter: meter}
-				req, err := http.NewRequestWithContext(overallCtx, http.MethodPost, target, reader)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-				req.Header.Set("Content-Type", "application/octet-stream")
-				req.Header.Set("User-Agent", stealthBrowserUserAgent)
-				req.ContentLength = int64(len(payload))
-				resp, err := workerClient.Do(req)
-				if err != nil {
-					errMu.Lock()
-					if firstErr == nil && overallCtx.Err() == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-				_, _ = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("测速地址返回状态：%d", resp.StatusCode)
-					}
-					errMu.Unlock()
-					return
-				}
-				if totalLimit > 0 && atomic.LoadInt64(&meter.totalBytes) >= totalLimit {
-					stopTransfer()
-					return
-				}
-			}
-		}()
+func (m *multiStreamSpeedMeter) upload(ctx context.Context, client *http.Client, target string, data []byte) error {
+	reader := &meteredSliceReader{data: data, meter: m}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, reader)
+	if err != nil {
+		return err
 	}
-	wg.Wait()
-	stopTransfer()
-	if tickerDone != nil {
-		<-tickerDone
+	req.ContentLength = int64(len(data))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("User-Agent", stealthBrowserUserAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
 	}
-
-	if mbps := meter.currentMbps(); mbps > 0 {
-		return mbps, nil
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		return fmt.Errorf("上传测速响应无效：HTTP %d", resp.StatusCode)
 	}
-	if firstErr != nil {
-		return 0, firstErr
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return err
 	}
-	return 0, errors.New("上传测速未收到有效数据")
+	if reader.offset.Load() != req.ContentLength {
+		return errors.New("上传未完成，测速服务提前返回")
+	}
+	// 写入本地代理缓冲区不代表上传完成，只统计收到成功响应的完整请求。
+	if ctx.Err() == nil {
+		m.record(req.ContentLength)
+	}
+	return ctx.Err()
 }
 
 type meteredSliceReader struct {
 	data   []byte
-	offset int
+	offset atomic.Int64
 	meter  *multiStreamSpeedMeter
 }
 
 func (r *meteredSliceReader) Read(p []byte) (int, error) {
-	if r.offset >= len(r.data) {
+	offset := r.offset.Load()
+	if offset >= int64(len(r.data)) {
 		return 0, io.EOF
 	}
-	n := copy(p, r.data[r.offset:])
-	r.offset += n
-	r.meter.record(int64(n))
+	if offset == 0 {
+		r.meter.begin()
+	}
+	n := copy(p, r.data[offset:])
+	r.offset.Add(int64(n))
 	return n, nil
 }
 
