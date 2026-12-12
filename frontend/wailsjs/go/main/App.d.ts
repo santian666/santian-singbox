@@ -76,6 +76,8 @@ export function SaveTheme(arg1:string):Promise<void>;
 
 export function SelectNode(arg1:string):Promise<void>;
 
+export function SelectNodeRequest(arg1:string,arg2:number):Promise<void>;
+
 export function ShareGroupLinks(arg1:string):Promise<Array<string>>;
 
 export function ShareLink(arg1:string):Promise<string>;

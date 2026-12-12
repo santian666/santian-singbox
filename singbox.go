@@ -262,6 +262,7 @@ func appProxyOnlyTun(settings Settings) bool {
 
 type SingBoxManager struct {
 	mu                     sync.Mutex
+	selectionTimer         *time.Timer
 	stateMu                sync.RWMutex
 	rootDir                string
 	corePath               string
@@ -545,26 +546,13 @@ func (m *SingBoxManager) SelectOutboundVerified(tag string) error {
 	if tag == "" {
 		return errors.New("节点出站标识为空")
 	}
-	fastErr := m.selectOutbound(tag, true)
-	if fastErr == nil {
+	// 写请求成功和超时都不能代替回读。正常路径立即检查，不固定等待。
+	err := confirmOutboundSelection(tag, func() error { return m.selectOutbound(tag, true) },
+		m.CurrentOutbound, 100*time.Millisecond, 50*time.Millisecond)
+	if err == nil {
 		return nil
 	}
-	reliableErr := m.selectOutbound(tag, false)
-	if reliableErr == nil {
-		return nil
-	}
-	if outboundSelectionMatches(tag, m.currentOutbound, 80*time.Millisecond, false) {
-		return nil
-	}
-	return fmt.Errorf("节点切换未确认成功：快速确认失败：%v；稳定重试失败：%w", fastErr, reliableErr)
-}
-
-func outboundSelectionMatches(tag string, current func(bool) (string, error), wait time.Duration, fast bool) bool {
-	if wait > 0 {
-		time.Sleep(wait)
-	}
-	selected, err := current(fast)
-	return err == nil && strings.TrimSpace(selected) == strings.TrimSpace(tag)
+	return m.SelectOutboundReliable(tag)
 }
 
 func (m *SingBoxManager) SelectOutboundReliable(tag string) error {
@@ -722,6 +710,10 @@ func (m *SingBoxManager) CloseConnections() error {
 }
 
 func (m *SingBoxManager) CloseConnection(id string) error {
+	return m.closeConnectionOnce(id, 0)
+}
+
+func (m *SingBoxManager) closeConnectionOnce(id string, timeout time.Duration) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return errors.New("连接 ID 不能为空")
@@ -731,6 +723,9 @@ func (m *SingBoxManager) CloseConnection(id string) error {
 		return err
 	}
 	m.applyClashAuth(req)
+	if timeout > 0 {
+		return doClashAPIOnce(req, timeout)
+	}
 	return doClashAPIFast(req)
 }
 
@@ -894,7 +889,9 @@ func (m *SingBoxManager) writeCacheSelectedTag(selectedTag string) {
 	}
 	markerPath := filepath.Join(filepath.Dir(m.cachePath), "cache-selected.tag")
 	_ = os.MkdirAll(filepath.Dir(markerPath), 0755)
-	_ = atomicWriteFile(markerPath, []byte(selectedTag), 0644)
+	if err := atomicWriteFile(markerPath, []byte(selectedTag), 0644); err != nil && m.logger != nil {
+		m.logger.Error("保存节点缓存标记失败：%v", err)
+	}
 }
 
 func (m *SingBoxManager) ensureCacheDBSelectedTag(selectedTag string) {
@@ -914,24 +911,61 @@ func (m *SingBoxManager) ensureCacheDBSelectedTag(selectedTag string) {
 	m.writeCacheSelectedTag(selectedTag)
 }
 
+func (m *SingBoxManager) queueSelectedDefault(selectedTag string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.selectionTimer != nil {
+		m.selectionTimer.Stop()
+	}
+	cmd := m.cmd
+	var pending *time.Timer
+	pending = time.AfterFunc(250*time.Millisecond, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.selectionTimer != pending || cmd == nil || m.cmd != cmd {
+			return
+		}
+		m.selectionTimer = nil
+		m.syncSelectedDefaultLocked(selectedTag)
+	})
+	m.selectionTimer = pending
+}
+
 func (m *SingBoxManager) SyncSelectedDefault(selectedTag string) {
 	if m == nil || strings.TrimSpace(m.config) == "" || strings.TrimSpace(selectedTag) == "" {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.selectionTimer != nil {
+		m.selectionTimer.Stop()
+		m.selectionTimer = nil
+	}
+	m.syncSelectedDefaultLocked(selectedTag)
+}
+
+func (m *SingBoxManager) syncSelectedDefaultLocked(selectedTag string) {
+	if err := m.saveSelectorConfigLocked(selectedTag); err != nil {
+		if m.logger != nil {
+			m.logger.Error("同步节点默认配置失败：%v", err)
+		}
+		return
+	}
 	m.writeCacheSelectedTag(selectedTag)
+}
+
+func (m *SingBoxManager) saveSelectorConfigLocked(selectedTag string) error {
 	data, err := os.ReadFile(m.config)
 	if err != nil {
-		return
+		return err
 	}
 	var cfg map[string]interface{}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return
+		return err
 	}
 	outbounds, ok := cfg["outbounds"].([]interface{})
 	if !ok {
-		return
+		return errors.New("配置缺少出站集合")
 	}
 	updated := false
 	for _, ob := range outbounds {
@@ -940,23 +974,26 @@ func (m *SingBoxManager) SyncSelectedDefault(selectedTag string) {
 			continue
 		}
 		if obMap["type"] == "selector" && obMap["tag"] == "proxy" {
-			if obMap["default"] != selectedTag {
-				obMap["default"] = selectedTag
-				updated = true
+			if obMap["default"] == selectedTag {
+				return nil
 			}
+			obMap["default"] = selectedTag
+			updated = true
 			break
 		}
 	}
 	if !updated {
-		return
+		return errors.New("配置缺少代理选择器")
 	}
 	newData, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	if err := atomicWriteFile(m.config, newData, 0600); err == nil {
-		m.lastVerifiedConfigHash = m.computeConfigVerificationHash(newData)
+	if err := atomicWriteFile(m.config, newData, 0600); err != nil {
+		return err
 	}
+	m.lastVerifiedConfigHash = m.computeConfigVerificationHash(newData)
+	return nil
 }
 
 func (m *SingBoxManager) FlushDNS() error {
@@ -1362,7 +1399,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 	swapped, err := swapCoreFiles(pairs)
 	if err != nil {
 		if wasRunning {
-			if startErr := m.startLocked(state); startErr != nil {
+			if startErr := m.startLocked(state, ""); startErr != nil {
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("替换 sing-box 组件失败：%w", err), fmt.Errorf("恢复旧内核代理失败：%w", startErr))
 			}
@@ -1374,7 +1411,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 	m.coreVer = ""
 
 	if wasRunning {
-		if err := m.startLocked(state); err != nil {
+		if err := m.startLocked(state, ""); err != nil {
 			_ = m.stopLocked(false, cleanupTun, true)
 			rollbackErr := rollbackCoreFiles(swapped)
 			m.coreVer = ""
@@ -1382,7 +1419,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("新内核启动失败：%w", err), fmt.Errorf("恢复旧内核文件失败：%w", rollbackErr))
 			}
-			if restoreErr := m.startLocked(state); restoreErr != nil {
+			if restoreErr := m.startLocked(state, ""); restoreErr != nil {
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("新内核启动失败：%w", err), fmt.Errorf("旧内核恢复启动失败：%w", restoreErr))
 			}
@@ -1405,23 +1442,24 @@ var resolveDirectDNSPlanFunc = resolveDirectDNSPlan
 func (m *SingBoxManager) Start(state PersistState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startWithTunRetryLocked(state)
+	return m.startWithTunRetryLocked(state, "")
 }
 
-func (m *SingBoxManager) startWithTunRetryLocked(state PersistState) error {
-	err := m.startLocked(state)
-	if err == nil || !effectiveTun(state.Settings) || runtime.GOOS != "windows" {
+var errTunNotReady = errors.New("TUN 网卡或路由未就绪")
+
+func (m *SingBoxManager) startWithTunRetryLocked(state PersistState, directDNS string) error {
+	err := m.startLocked(state, directDNS)
+	if !errors.Is(err, errTunNotReady) || !effectiveTun(state.Settings) || runtime.GOOS != "windows" {
 		return err
 	}
 	if m.logger != nil {
-		m.logger.Info("TUN 首次启动未就绪，正在彻底清理残留虚拟网卡并自动重试一次：%v", err)
+		m.logger.Info("TUN 首次启动未就绪，清理后重试一次：%v", err)
 	}
-	cleanupTunInterface(m.logger)
 	time.Sleep(600 * time.Millisecond)
-	return m.startLocked(state)
+	return m.startLocked(state, directDNS)
 }
 
-func (m *SingBoxManager) startLocked(state PersistState) error {
+func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error {
 	normalizeSettings(&state.Settings)
 	m.repairedRemovedTags = nil
 	if m.cmd != nil && m.cmd.Process != nil {
@@ -1444,7 +1482,13 @@ func (m *SingBoxManager) startLocked(state PersistState) error {
 	if err := validateProxyMapPorts(state.Settings, len(proxyMapNodes)); err != nil {
 		return err
 	}
-	dnsPlan := resolveDirectDNSPlanFunc(m.logger)
+	dnsPlan := defaultAutoDNSPlan()
+	if directDNS == "" {
+		dnsPlan = resolveDirectDNSPlanFunc(m.logger)
+	} else {
+		dnsPlan.Direct.Server = directDNS
+		dnsPlan.DirectSource = "pinned"
+	}
 	if err := m.ensureRuleSets(state.Settings); err != nil {
 		return err
 	}
@@ -1548,15 +1592,16 @@ func (m *SingBoxManager) startLocked(state PersistState) error {
 		m.watchExit(cmd, done)
 	})
 
+	cleanupTun := effectiveTun(state.Settings)
 	if err := waitPortOrProcessExit("127.0.0.1", state.Settings.MixedPort, startupPortTimeout, done); err != nil {
-		reason := m.stopLocked(false, true, true)
+		reason := m.stopLocked(false, cleanupTun, true)
 		if reason != nil {
 			return fmt.Errorf("sing-box 启动后已退出：%w", reason)
 		}
 		return fmt.Errorf("sing-box 未能监听本地代理端口 %d，请检查端口是否被占用、节点配置是否可用或内核初始化是否超时：%w", state.Settings.MixedPort, err)
 	}
 	if err := waitPortOrProcessExit("127.0.0.1", clashAPIPort, startupPortTimeout, done); err != nil {
-		reason := m.stopLocked(false, true, true)
+		reason := m.stopLocked(false, cleanupTun, true)
 		if reason != nil {
 			return fmt.Errorf("sing-box 启动后已退出：%w", reason)
 		}
@@ -1573,29 +1618,23 @@ func (m *SingBoxManager) startLocked(state PersistState) error {
 		closeStaleFakeIPTCPConnections(m.logger)
 		flushWindowsDNSCache(m.logger)
 		m.logger.Info("TUN 已接管系统网络：%s", tunInterfaceName)
-		mixedPort := state.Settings.MixedPort
-		safeGo(m.logger, "TUN 启动后异步探测", func() {
-			if err := verifyLocalProxyConnectivity(mixedPort, tunConnectivityTimeout); err != nil && m.logger != nil {
-				m.logger.Info("TUN 已接管网络，但当前节点暂未通过出网探测（可随时切换其他节点）：%v", err)
-			}
-		})
 	}
 	if state.Settings.ProxyMap && len(proxyMapNodes) > 0 {
 		ports := sequentialPorts(state.Settings.ProxyMapStartPort, len(proxyMapNodes))
 		port, err := waitPortsOrProcessExit("127.0.0.1", ports, startupPortTimeout, done)
 		if err != nil {
-			_ = m.stopLocked(false, true, true)
+			_ = m.stopLocked(false, cleanupTun, true)
 			return fmt.Errorf("代理映射端口 %d 未能监听：%w", port, err)
 		}
 	}
 	if selectedTag := nodeOutboundTag(node); selectedTag != "" {
 		if err := m.SelectOutboundReliable(selectedTag); err != nil {
-			_ = m.stopLocked(false, true, true)
+			_ = m.stopLocked(false, cleanupTun, true)
 			return fmt.Errorf("启动同步所选节点失败：%w", err)
 		}
 	}
 	if err := m.ValidateRuntimeSettings(state.Settings); err != nil {
-		_ = m.stopLocked(false, true, true)
+		_ = m.stopLocked(false, cleanupTun, true)
 		return fmt.Errorf("运行配置校验失败：%w", err)
 	}
 	if externalProxyCount > 0 {
@@ -1603,7 +1642,7 @@ func (m *SingBoxManager) startLocked(state PersistState) error {
 	}
 	if state.Settings.SystemProxy && runtime.GOOS == "windows" {
 		if err := EnableSystemProxy(state.Settings.MixedPort); err != nil {
-			_ = m.stopLocked(false, true, true)
+			_ = m.stopLocked(false, cleanupTun, true)
 			return err
 		}
 		m.logger.Info("系统代理已开启：127.0.0.1:%d", state.Settings.MixedPort)
@@ -1644,13 +1683,17 @@ func (m *SingBoxManager) StopWithoutSystemProxyCleanup() error {
 }
 
 func (m *SingBoxManager) Restart(state PersistState, cleanupTun bool) error {
+	return m.restartWithDNS(state, cleanupTun, "")
+}
+
+func (m *SingBoxManager) restartWithDNS(state PersistState, cleanupTun bool, directDNS string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	previousDNS := m.RunningDirectDNS()
 	normalizeSettings(&state.Settings)
 	if effectiveTun(state.Settings) {
 		cleanupTun = true
 	}
-	prevProxyMapStart := m.proxyMapStartPort
 	prevProxyMapCount := m.proxyMapPortCount
 	nextProxyMapCount := 0
 	if state.Settings.ProxyMap {
@@ -1660,19 +1703,20 @@ func (m *SingBoxManager) Restart(state PersistState, cleanupTun bool) error {
 	if err := m.stopLocked(false, cleanupTun, waitProcessGone); err != nil {
 		return err
 	}
-	waitTCPPortFree("127.0.0.1", state.Settings.MixedPort, 3*time.Second)
-	waitTCPPortFree("127.0.0.1", clashAPIPort, 3*time.Second)
-	if prevProxyMapStart > 0 && prevProxyMapCount > 0 {
-		for _, port := range sequentialPorts(prevProxyMapStart, prevProxyMapCount) {
-			waitTCPPortFree("127.0.0.1", port, 2*time.Second)
-		}
+	// 只等待新配置实际使用的端口，旧配置独有端口不影响启动。
+	ports := []int{state.Settings.MixedPort, clashAPIPort}
+	ports = append(ports, sequentialPorts(state.Settings.ProxyMapStartPort, nextProxyMapCount)...)
+	if err := waitProxyPortsFree(ports, 3*time.Second); err != nil {
+		return err
 	}
-	if state.Settings.ProxyMap && nextProxyMapCount > 0 {
-		for _, port := range sequentialPorts(state.Settings.ProxyMapStartPort, nextProxyMapCount) {
-			waitTCPPortFree("127.0.0.1", port, 2*time.Second)
-		}
+	err := m.startWithTunRetryLocked(state, directDNS)
+	if err == nil || directDNS == "" || previousDNS == "" || previousDNS == directDNS || errors.Is(err, errTunNotReady) {
+		return err
 	}
-	return m.startWithTunRetryLocked(state)
+	if restoreErr := m.startLocked(state, previousDNS); restoreErr != nil {
+		return errors.Join(err, fmt.Errorf("恢复原 DNS 配置失败：%w", restoreErr))
+	}
+	return fmt.Errorf("已恢复原 DNS 配置，等待出网复核：%w", err)
 }
 
 func (m *SingBoxManager) CleanupStale() error {
@@ -1708,7 +1752,7 @@ func (m *SingBoxManager) CleanupStale() error {
 		}
 		waitProcessPathGone(m.corePath, 3*time.Second)
 	}
-	m.cleanupForeignSanTianCores()
+	m.warnForeignSanTianCores()
 	remaining, err := staleSingBoxPIDsByPath(m.corePath)
 	if err != nil {
 		return fmt.Errorf("复查残留 sing-box 失败：%w", err)
@@ -1723,29 +1767,17 @@ func (m *SingBoxManager) CleanupStale() error {
 	return nil
 }
 
-// cleanupForeignSanTianCores 结束其他 SanTian 副本（例如另一个目录里的旧版本）遗留的 sing-box 内核。
-// 这类残留内核会一直占用名为 SanTian 的 TUN 网卡，导致本程序开启 TUN 时报
-// “create adapter: Cannot create a file when that file already exists”。
-func (m *SingBoxManager) cleanupForeignSanTianCores() {
+// 其他安装目录的进程不归当前实例管理，即使父进程已退出也只提示。
+func (m *SingBoxManager) warnForeignSanTianCores() {
+	if m.logger == nil {
+		return
+	}
 	processes, err := listProcesses()
 	if err != nil {
 		return
 	}
 	for _, item := range orphanedForeignSanTianCores(m.corePath, processes, sanTianAppExeExists) {
-		killed := false
-		if process, err := os.FindProcess(item.PID); err == nil && process.Kill() == nil {
-			killed = true
-		} else if _, err := runCommandOutput("taskkill", "/PID", strconv.Itoa(item.PID), "/T", "/F"); err == nil {
-			killed = true
-		}
-		if m.logger == nil {
-			continue
-		}
-		if killed {
-			m.logger.Info("已结束其他 SanTian 副本遗留的 sing-box 内核：PID %d，%s", item.PID, item.Path)
-		} else {
-			m.logger.Error("无法结束其他 SanTian 副本遗留的 sing-box 内核：PID %d，%s，请在任务管理器中手动结束", item.PID, item.Path)
-		}
+		m.logger.Info("检测到其他目录的 SanTian 内核（PID %d），未结束该进程。如有端口或网卡冲突，请检查其他实例", item.PID)
 	}
 }
 
@@ -1753,7 +1785,7 @@ func sanTianAppExeExists(dir string) bool {
 	return fileExists(filepath.Join(dir, "SanTian-Singbox.exe"))
 }
 
-// orphanedForeignSanTianCores 找出可以安全结束的“其他 SanTian 副本遗留的内核”，条件全部满足才算：
+// orphanedForeignSanTianCores 找出可能由其他 SanTian 副本遗留的内核：
 //   - 进程名是 sing-box.exe，路径可读，且与当前内核路径不同；
 //   - 位于某个目录的 bin 子目录下，且该目录里有 SanTian-Singbox.exe（即另一份 SanTian）；
 //   - 父进程不是正在运行的 SanTian-Singbox.exe（避免打断另一个仍在使用的实例）。
@@ -1811,6 +1843,10 @@ func staleSingBoxPIDsByPath(corePath string) ([]int, error) {
 }
 
 func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, waitProcessGone bool) error {
+	if m.selectionTimer != nil {
+		m.selectionTimer.Stop()
+		m.selectionTimer = nil
+	}
 	m.proxyMapStartPort = 0
 	m.proxyMapPortCount = 0
 	m.runtimeOutboundTags = nil
@@ -4960,6 +4996,10 @@ func verifyLocalProxyConnectivity(port int, timeout time.Duration) error {
 }
 
 func verifyLocalProxyConnectivityURLs(port int, timeout time.Duration, probeURLs []string) error {
+	return verifyProxyURLsContext(context.Background(), port, timeout, probeURLs)
+}
+
+func verifyProxyURLsContext(parent context.Context, port int, timeout time.Duration, probeURLs []string) error {
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("本地代理端口 %d 无效", port)
 	}
@@ -4970,7 +5010,7 @@ func verifyLocalProxyConnectivityURLs(port int, timeout time.Duration, probeURLs
 		return errors.New("没有可用的网络验证地址")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	dialTimeout := timeout
@@ -5011,7 +5051,7 @@ func verifyLocalProxyConnectivityURLs(port int, timeout time.Duration, probeURLs
 				resp, err = client.Do(req)
 				if resp != nil {
 					_ = resp.Body.Close()
-					if err == nil && (resp.StatusCode == http.StatusProxyAuthRequired || resp.StatusCode >= 500) {
+					if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 						err = fmt.Errorf("HTTP %d", resp.StatusCode)
 					}
 				}

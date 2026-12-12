@@ -294,7 +294,7 @@ func decideDirectDNSAction(running string, runningReachable bool, resolved strin
 	if runningReachable {
 		return directDNSKeep
 	}
-	if resolvedSource == "default" {
+	if resolved == "" || resolvedSource == "default" {
 		return directDNSKeep
 	}
 	if resolved == running {
@@ -329,7 +329,8 @@ type directDNSHealthChecker struct {
 	probeDNS        func(server string) (time.Duration, bool)
 	invalidateCache func()
 	resolvePlan     func() (server string, source string)
-	restart         func() error
+	restart         func(server string) error
+	app             *App
 	runningDNS      func() string
 	now             func() time.Time
 	sleep           func(time.Duration)
@@ -345,6 +346,7 @@ type directDNSHealthChecker struct {
 
 func newDirectDNSHealthChecker(a *App) *directDNSHealthChecker {
 	return &directDNSHealthChecker{
+		app:             a,
 		getFingerprint:  currentNetworkFingerprintFunc,
 		probeDNS:        probeDirectUDPDNSFunc,
 		invalidateCache: invalidateDirectDNSCache,
@@ -352,9 +354,7 @@ func newDirectDNSHealthChecker(a *App) *directDNSHealthChecker {
 			plan := resolveDirectDNSPlanFunc(a.logger)
 			return plan.Direct.Server, plan.DirectSource
 		},
-		restart: func() error {
-			return a.restartForDirectDNS()
-		},
+		restart: a.restartForDirectDNS,
 		runningDNS: func() string {
 			if a == nil || a.manager == nil {
 				return ""
@@ -476,6 +476,17 @@ func (c *directDNSHealthChecker) logNoRestartThrottled(reason string, now time.T
 }
 
 func (c *directDNSHealthChecker) CheckHealth() bool {
+	var epoch uint64
+	var pid int
+	var selected string
+	if a := c.app; a != nil {
+		epoch = a.operationEpoch.Load()
+		pid = a.manager.CurrentPID()
+		selected, _ = a.store.TrafficTarget()
+		if pid == 0 || selected == "" {
+			return false
+		}
+	}
 	c.mu.Lock()
 	now := time.Now()
 	if c.now != nil {
@@ -626,7 +637,15 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	}
 	c.mu.Unlock()
 
-	// 持有 proxyOpMu（使用 TryLock）
+	// 复测不占操作锁，避免 DNS 超时阻塞手动停止或切换。
+	if a := c.app; a != nil {
+		if epoch != a.operationEpoch.Load() || c.probeDNS == nil || running == "" {
+			return false
+		}
+		if _, ok := c.probeDNS(running); ok {
+			return false
+		}
+	}
 	if c.tryLockProxyOp != nil {
 		if !c.tryLockProxyOp() {
 			c.mu.Lock()
@@ -645,20 +664,33 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		return false
 	}
 
-	if c.restart != nil {
-		if err := c.restart(); err != nil {
-			if c.logInfo != nil {
-				c.logInfo("直连 DNS 切换重启失败：%v", err)
-			}
+	if a := c.app; a != nil {
+		// DNS 探测期间可能已停止代理、换节点或重建内核，锁内复核再提交。
+		settings, _ := a.store.settingsAndNodeName()
+		if !shouldRunProxy(settings) || c.getFingerprint() != currentFP {
 			return false
 		}
+		id, _ := a.store.TrafficTarget()
+		if a.isQuitting() || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
+			selected != id || running != a.manager.RunningDirectDNS() {
+			return false
+		}
+		a.cancelBackgroundChecks()
 	}
-
+	// 失败也计入限频，避免连续重启。
 	c.updateLastRestart(now)
 	c.mu.Lock()
 	c.directDNSFailCount = 0
 	c.restartHistory = append(c.restartHistory, now)
 	c.mu.Unlock()
+	if c.restart != nil {
+		if err := c.restart(resolved); err != nil {
+			if c.logError != nil {
+				c.logError("直连 DNS 切换重启失败：%v", err)
+			}
+			return false
+		}
+	}
 	if c.logInfo != nil {
 		c.logInfo("直连 DNS 已切换：%s → %s，已重启内核", running, resolved)
 	}

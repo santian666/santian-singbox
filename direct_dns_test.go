@@ -406,7 +406,10 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "10.0.0.1", "physical"
 			},
-			restart: func() error {
+			restart: func(server string) error {
+				if server != "10.0.0.1" {
+					t.Fatalf("未采用本轮选定的 DNS：%s", server)
+				}
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -450,7 +453,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "119.29.29.29", "fallback"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -489,7 +492,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "223.5.5.5", "default"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -522,7 +525,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "10.0.0.1", "physical"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -557,7 +560,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "10.0.0.1", "physical"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -613,7 +616,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				n := atomic.AddInt32(&resolveCount, 1)
 				return fmt.Sprintf("10.0.0.%d", n), "physical"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -651,7 +654,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "10.0.0.1", "physical"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -689,7 +692,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				next++
 				return fmt.Sprintf("10.0.0.%d", next), "fallback"
 			},
-			restart: func() error {
+			restart: func(string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},

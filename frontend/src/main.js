@@ -1320,8 +1320,8 @@ var ia = ln((an, sn) => {
   function SaveThemeApi(e) {
     return window.go.main.App.SaveTheme ? window.go.main.App.SaveTheme(e) : Promise.resolve();
   }
-  function vn(e) {
-    return window.go.main.App.SelectNode(e);
+  function vn(id, seq) {
+    return window.go.main.App.SelectNodeRequest(id, seq);
   }
   function bn(e) {
     return window.go.main.App.StartIperf3(e);
@@ -1431,8 +1431,7 @@ var ia = ln((an, sn) => {
       connectionsTimer: 0,
       lastAckedFaultSeq: 0,
       selectingNodeId: "",
-      committedSelectedId: "",
-      selectNodeReqSeq: 0,
+      selectNodeReqSeq: Math.trunc(performance.timeOrigin * 1000),
       proxyMapScrollTop: 0,
       uiPaused: !1,
       lastStatePollAt: 0,
@@ -2356,8 +2355,11 @@ var ia = ln((an, sn) => {
     window.__sanTianStateLoading = !0;
     try {
       s.lastStatePollAt = Date.now();
+      const seq = s.selectNodeReqSeq, pending = s.selectingNodeId;
       const e = await wn();
-      if (!s.uiPaused || force) Ge(e);
+      if (seq !== s.selectNodeReqSeq || pending !== s.selectingNodeId) {
+        queueStateRefresh(0);
+      } else if (!s.uiPaused || force) Ge(e);
     } finally {
       ((window.__sanTianStateLoading = !1),
         !s.uiPaused &&
@@ -2383,27 +2385,27 @@ var ia = ln((an, sn) => {
     const cb = Boolean(e.circuitBreakerActive),
       hs = String(e.networkHealthStatus || ""),
       fseq = Number(e.networkFaultSeq || 0);
-    if (!s.selectingNodeId) s.committedSelectedId = e.selectedId || "";
-    const effectiveSelectedId = s.selectingNodeId || e.selectedId || "";
-    if (s.selectingNodeId && e.selectedId === s.selectingNodeId) s.selectingNodeId = "";
     const startupPending = Boolean(e.startupPending && !n);
     const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
     const rb = c("runBadge");
     if (rb) {
       let badgeText = n ? "\u8FD0\u884C\u4E2D" : startupPending ? "正在恢复代理..." : "\u672A\u8FD0\u884C";
-      if (hs === "local_offline") badgeText = leakLockActive ? "本机断网 · 防漏锁定" : "本机断网";
-      else if (hs === "node_down") badgeText = leakLockActive ? "节点不可达 · 防漏锁定" : "节点不可达";
+      if (hs === "local_offline") badgeText = "本地探测异常";
+      else if (hs === "node_down") badgeText = "代理出网异常";
+      else if (hs === "checking" && n) badgeText = "出网验证中";
+      else if (hs === "unconfirmed" && n) badgeText = "出站待核实";
+      else if (hs === "verified" && n) badgeText = "出网正常";
       else if (hs === "core_down") badgeText = leakLockActive ? "内核异常 · 防漏锁定" : "内核异常";
       else if (hs === "degraded" && n) badgeText = e.networkHealthTitle || "延迟偏高";
       else if (cb) badgeText = "安全熔断中";
       const isFault = hs === "local_offline" || hs === "node_down" || hs === "core_down";
-      const isDegraded = hs === "degraded" && n;
+      const isDegraded = (hs === "degraded" || hs === "unconfirmed") && n;
       rb.textContent = badgeText;
-      rb.classList.toggle("running", n && !cb && !isFault && !isDegraded);
+      rb.classList.toggle("running", n && !cb && hs === "verified");
       rb.classList.toggle("degraded", isDegraded);
       rb.classList.toggle("fault", isFault);
       rb.classList.toggle("circuit-breaker", cb);
-      rb.classList.toggle("working", W("settings") || startupPending);
+      rb.classList.toggle("working", W("settings") || startupPending || (n && hs === "checking"));
     }
     if (startupPending) {
       queueStateRefresh(450);
@@ -2417,10 +2419,10 @@ var ia = ln((an, sn) => {
         if (badgeEl) {
           badgeEl.textContent =
             hs === "local_offline"
-              ? "本机物理网络中断" + lockSuffix
+              ? "本地网络探测异常" + lockSuffix
               : hs === "core_down"
                 ? "sing-box 内核异常" + lockSuffix
-                : "代理节点无响应" + lockSuffix;
+                : "代理出网异常" + lockSuffix;
         }
         if (c("faultAlertTitle")) c("faultAlertTitle").textContent = e.networkHealthTitle || "检测到代理故障";
         if (c("faultAlertMessage")) c("faultAlertMessage").textContent = e.networkHealthMessage || "";
@@ -2563,7 +2565,7 @@ var ia = ln((an, sn) => {
     const t = e.nodes || [],
       n = e.groups || [],
       a = e.logs || [],
-      sel = s.selectingNodeId || e.selectedId;
+      sel = e.selectedId;
     (s.page === "home"
       ? (Oe(n, t), Ce(t, sel))
       : s.page === "proxyMap"
@@ -2953,7 +2955,7 @@ var ia = ln((an, sn) => {
       return;
     }
     const renderNode = (v) => {
-        const w = v.id === t,
+        const w = v.id === t && !s.selectingNodeId,
           x = s.selectingNodeId === v.id,
           y = W(`deleteNode:${v.id}`),
           z = s.testingNodeId === v.id,
@@ -2977,7 +2979,7 @@ var ia = ln((an, sn) => {
             <span class="node-traffic" title="${m(D)}">${m(D)}</span>
           </div>
           <div class="node-actions">
-            <button class="select ${w ? "selected-action" : ""} ${x ? "is-busy" : ""}" data-select="${nid}" ${w || A ? "disabled" : ""}>${w ? "已选择" : x ? "选择中" : "选择"}</button>
+            <button class="select ${w ? "selected-action" : ""} ${x ? "is-busy" : ""}" data-select="${nid}" ${w || x || A ? "disabled" : ""}>${x ? "切换中" : w ? "已选择" : "选择"}</button>
             <button class="${z ? "is-busy" : ""}" data-test="${nid}" ${A ? "disabled" : ""}>${z ? "测试中" : "测试"}</button>
             <button data-edit-node="${nid}" ${A ? "disabled" : ""}>编辑</button>
             <button data-share-node="${nid}" ${A ? "disabled" : ""}>分享</button>
@@ -2996,28 +2998,29 @@ var ia = ln((an, sn) => {
           if (x.select) {
             const targetId = x.select;
             if (!s.lastState) return;
-            const prevCommitted = s.committedSelectedId || s.lastState.selectedId || "";
-            if (!s.lastState.running && (s.lastState.selectedId || "") === targetId && s.committedSelectedId === targetId) return;
-            const reqSeq = (s.selectNodeReqSeq = (s.selectNodeReqSeq || 0) + 1);
+            if (s.selectingNodeId === targetId) return;
+            const reqSeq = ++s.selectNodeReqSeq;
             s.selectingNodeId = targetId;
-            s.lastState.selectedId = targetId;
-            Ce(s.lastState.nodes || [], targetId);
-            vn(targetId)
+            Ce(s.lastState.nodes || [], s.lastState.selectedId);
+            vn(targetId, reqSeq)
               .then(() => {
                 if (s.selectNodeReqSeq === reqSeq) {
                   s.selectingNodeId = "";
-                  s.committedSelectedId = targetId;
-                  if (s.lastState) s.lastState.selectedId = targetId;
-                  P("节点已选择");
+                  if (s.lastState) {
+                    s.lastState.selectedId = targetId;
+                    Ce(s.lastState.nodes || [], targetId);
+                  }
+                  queueStateRefresh(0);
                 }
               })
               .catch((y) => {
                 if (s.selectNodeReqSeq === reqSeq) {
                   s.selectingNodeId = "";
                   if (s.lastState) {
-                    s.lastState.selectedId = prevCommitted;
-                    Ce(s.lastState.nodes || [], prevCommitted);
+                    s.lastState.selectedId = "";
+                    Ce(s.lastState.nodes || [], "");
                   }
+                  queueStateRefresh(0);
                   P(J(y));
                 }
               });

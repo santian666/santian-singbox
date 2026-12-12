@@ -246,20 +246,22 @@ func (a *App) trayApplySettings(command trayProxyCommand) {
 }
 
 func (a *App) refreshTrayMenu() {
-	if a == nil || a.store == nil {
+	if a == nil || a.store == nil || !a.hasTray() {
 		return
 	}
-	state := a.store.Snapshot()
-	normalizeSettings(&state.Settings)
+	settings, nodeName := a.store.settingsAndNodeName()
+	normalizeSettings(&settings)
 	running := a.manager != nil && a.manager.Running()
-	nodeName := selectedNodeLogName(state.Nodes, state.SelectedID)
-	if strings.TrimSpace(state.SelectedID) == "" || strings.TrimSpace(nodeName) == "" {
+	if strings.TrimSpace(nodeName) == "" {
 		nodeName = "未选择"
 	}
 	nodeName = truncateTrayText(nodeName, 28)
-	entrance := trayProxyEntranceLabel(state.Settings)
-	mode := trayProxyModeLabel(state.Settings.Mode)
+	entrance := trayProxyEntranceLabel(settings)
+	mode := trayProxyModeLabel(settings.Mode)
 	healthStatus, healthTitle, _, _ := a.currentNetworkHealth()
+	if healthStatus == "unconfirmed" {
+		nodeName = "出站待核实"
+	}
 	status := "代理状态：已停止"
 	iconKind := trayIconKindIdle
 	switch {
@@ -273,6 +275,9 @@ func (a *App) refreshTrayMenu() {
 		}
 		status = "代理状态：❌ " + truncateTrayText(label, 24)
 		iconKind = trayIconKindFault
+	case (healthStatus == "checking" || healthStatus == "unconfirmed") && running:
+		status = "代理状态：" + healthTitle + " · " + mode
+		iconKind = trayIconKindDegraded
 	case healthStatus == "degraded" && running:
 		label := strings.TrimSpace(healthTitle)
 		if label == "" {
@@ -286,7 +291,7 @@ func (a *App) refreshTrayMenu() {
 	case running:
 		status = "代理状态：内核运行 · 入口已关闭"
 		iconKind = trayIconKindRunning
-	case shouldRunProxy(state.Settings):
+	case shouldRunProxy(settings):
 		status = "代理状态：正在连接 · " + entrance + " · " + mode
 		iconKind = trayIconKindDegraded
 	}
@@ -302,12 +307,12 @@ func (a *App) refreshTrayMenu() {
 	setTrayMenuTitle(items.currentNode, &items.currentNodeTitle, currentNodeTitle)
 	setTrayMenuTitle(items.status, &items.statusTitle, status)
 	setTrayMenuEnabled(items.start, !running)
-	setTrayMenuEnabled(items.stop, running || shouldRunProxy(state.Settings))
-	setTrayMenuEnabled(items.restart, running || shouldRunProxy(state.Settings))
-	setTrayMenuChecked(items.systemProxy, state.Settings.SystemProxy)
-	setTrayMenuChecked(items.tun, state.Settings.Tun)
-	setTrayMenuChecked(items.global, state.Settings.Mode == "global")
-	setTrayMenuChecked(items.rule, state.Settings.Mode == "rule")
+	setTrayMenuEnabled(items.stop, running || shouldRunProxy(settings))
+	setTrayMenuEnabled(items.restart, running || shouldRunProxy(settings))
+	setTrayMenuChecked(items.systemProxy, settings.SystemProxy)
+	setTrayMenuChecked(items.tun, settings.Tun)
+	setTrayMenuChecked(items.global, settings.Mode == "global")
+	setTrayMenuChecked(items.rule, settings.Mode == "rule")
 	if items.iconKind != iconKind {
 		systray.SetIcon(trayIconForBadge(iconKind))
 		items.iconKind = iconKind

@@ -150,6 +150,10 @@ export function SelectNode(arg1) {
   return window['go']['main']['App']['SelectNode'](arg1);
 }
 
+export function SelectNodeRequest(arg1, arg2) {
+  return window['go']['main']['App']['SelectNodeRequest'](arg1, arg2);
+}
+
 export function ShareGroupLinks(arg1) {
   return window['go']['main']['App']['ShareGroupLinks'](arg1);
 }

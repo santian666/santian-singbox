@@ -1,16 +1,238 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestModeConnectionIDsPreserveMappings(t *testing.T) {
+	snapshot := ConnectionsSnapshot{Connections: []ConnectionItem{
+		{ID: "mapped", Chains: []string{"proxy", "proxy-map-out-1"}},
+		{ID: "regular", Chains: []string{"node", "proxy"}},
+		{ID: "local", Chains: []string{"direct"}},
+		{ID: "unknown"},
+	}}
+	for mode, expected := range map[string]string{"rule": "regular", "global": "local"} {
+		if ids := modeConnectionIDs(snapshot, mode, "node"); !slices.Equal(ids, []string{expected}) {
+			t.Fatalf("切换到 %s 时清理范围错误：%v", mode, ids)
+		}
+	}
+}
+
+func TestHotSwitch3000MockNodes(t *testing.T) {
+	root := t.TempDir()
+	logger := NewLogger(filepath.Join(root, "test.log"))
+	defer logger.Close()
+	state := benchmarkState(3000)
+	// 仅验证选择器与落盘，不启动真实进程，也不访问出网服务。
+	state.Settings.MixedPort = 0
+	store := &Store{state: state, selectionPath: filepath.Join(root, "selection.dat")}
+	manager := &SingBoxManager{
+		cmd:                 &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}},
+		runtimeOutboundTags: runtimeOutboundTagSet(state.Nodes),
+	}
+	defer func() {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		if manager.selectionTimer != nil {
+			manager.selectionTimer.Stop()
+			manager.selectionTimer = nil
+		}
+	}()
+	app := &App{store: store, logger: logger, manager: manager}
+	var actual atomic.Value
+	actual.Store(state.SelectedID)
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxies/proxy" {
+			t.Errorf("热切换不应访问 %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodPut {
+			var body struct{ Name string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			writes.Add(1)
+			actual.Store(body.Name)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"now": actual.Load()})
+	}))
+	defer server.Close()
+	original := clashAPIAddress
+	clashAPIAddress = server.Listener.Addr().String()
+	defer func() { clashAPIAddress = original }()
+	var seq uint64
+	for _, tun := range []bool{false, true} {
+		for _, mode := range []string{"global", "rule"} {
+			store.state.Settings.SystemProxy, store.state.Settings.Tun = !tun, tun
+			store.state.Settings.Mode = mode
+			var samples []time.Duration
+			for range 100 {
+				seq++
+				id := state.Nodes[int(seq)*997%len(state.Nodes)].ID
+				start := time.Now()
+				if err := app.SelectNodeRequest(id, seq); err != nil {
+					t.Fatal(err)
+				}
+				samples = append(samples, time.Since(start))
+				if actual.Load() != id || store.state.SelectedID != id || writes.Load() != int32(seq) {
+					t.Fatalf("第 %d 次切换结果不一致或有多余请求", seq)
+				}
+			}
+			slices.Sort(samples)
+			t.Logf("TUN=%v，模式=%s，100 次模拟切换：P50=%v，P95=%v", tun, mode, samples[49], samples[94])
+		}
+	}
+}
+
+func TestDNSRecheckSupersededByUser(t *testing.T) {
+	state := benchmarkState(1)
+	state.Settings.SystemProxy = true
+	manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: "192.0.2.1"}
+	app := &App{store: &Store{state: state}, manager: manager}
+	checker := newDirectDNSHealthChecker(app)
+	checker.getFingerprint = func() networkFingerprint { return networkFingerprint{} }
+	checker.invalidateCache = nil
+	checker.probeDNS = func(string) (time.Duration, bool) { return 0, false }
+	checker.resolvePlan = func() (string, string) { return "192.0.2.2", "physical" }
+	checker.tryLockProxyOp = func() bool {
+		app.preemptBackgroundChecks()
+		return app.proxyOpMu.TryLock()
+	}
+	checker.restart = func(string) error {
+		t.Fatal("已过期的 DNS 决策不得重启内核")
+		return nil
+	}
+	checker.SetForceReselect()
+	if checker.CheckHealth() {
+		t.Fatal("不应切换 DNS")
+	}
+}
+
+func TestVerifiedSelectorReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		applyAt, writes int32
+	}{
+		{"立即生效", 1, 1}, {"第二次才生效", 2, 2}, {"始终不生效", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/proxies/proxy" {
+					t.Errorf("出现无关操作：%s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				switch r.Method {
+				case http.MethodPut:
+					writes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case http.MethodGet:
+					reads.Add(1)
+					if tc.applyAt > 0 && writes.Load() >= tc.applyAt {
+						io.WriteString(w, `{"now":"new"}`)
+					} else {
+						io.WriteString(w, `{"now":"old"}`)
+					}
+				default:
+					t.Errorf("意外请求：%s", r.Method)
+				}
+			}))
+			defer server.Close()
+			original := clashAPIAddress
+			clashAPIAddress = server.Listener.Addr().String()
+			defer func() { clashAPIAddress = original }()
+			manager := &SingBoxManager{}
+			committed := false
+			err := switchOutboundThenCommit("new", manager.CurrentOutbound, manager.SelectOutboundVerified, func() error {
+				committed = true
+				return nil
+			})
+			if committed != (tc.applyAt > 0) || (err == nil) != committed || writes.Load() != tc.writes || reads.Load() < 2 {
+				t.Fatalf("提交=%v，写=%d，读=%d，错误=%v", committed, writes.Load(), reads.Load(), err)
+			}
+			if tc.applyAt == 1 && reads.Load() != 2 {
+				t.Fatal("正常切换只需一次原值读取和一次目标确认")
+			}
+		})
+	}
+}
+
+func TestCandidateValidationAndRollbackFailure(t *testing.T) {
+	actual := "old"
+	err := switchOutboundThenCommit("new", func() (string, error) { return actual, nil }, func(tag string) error {
+		if tag == "old" {
+			return errors.New("回滚失败")
+		}
+		actual = tag
+		return nil
+	}, func() error { return context.Canceled })
+	if !errors.Is(err, errSelectionUnknown) || !errors.Is(err, context.Canceled) || actual != "new" {
+		t.Fatalf("验证取消且回滚失败时必须中止后续切换：%v", err)
+	}
+}
+
+func TestQueuedSelectionSuperseded(t *testing.T) {
+	app := &App{store: &Store{}, selectionRequestSeq: 10}
+	if err := app.SelectNodeRequest("old", 9); err == nil || app.operationEpoch.Load() != 0 {
+		t.Fatal("迟到请求不应抢占新操作")
+	}
+	app.proxyOpMu.Lock()
+	defer app.proxyOpMu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- app.SelectNodeRequest("new", 11) }()
+	until := time.Now().Add(time.Second)
+	for app.operationEpoch.Load() == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	app.preemptBackgroundChecks()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "过期") {
+			t.Fatalf("排队中的选择未被取消：%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("过期选择仍在等待操作锁")
+	}
+}
+
+func TestProxyPortsShareDeadline(t *testing.T) {
+	var ports []int
+	for range 8 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	start := time.Now()
+	err := waitProxyPortsFree(append(ports, ports...), 120*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "8 个端口") || time.Since(start) > 700*time.Millisecond {
+		t.Fatalf("未按共享截止时间去重等待：%v，耗时 %v", err, time.Since(start))
+	}
+}
 
 func TestProxyMapPortChecksCoverMiddlePort(t *testing.T) {
 	listeners := make([]net.Listener, 0, 3)

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/systray"
@@ -35,6 +36,7 @@ const maxBatchTestNodes = 5000
 
 var (
 	errProxyOperationBusy  = errors.New("代理正在执行其他操作")
+	errSelectionUnknown    = errors.New("未确认实际出站，已停止尝试")
 	errSystemProxyEntrance = errors.New("系统代理入口异常")
 )
 
@@ -45,6 +47,10 @@ type App struct {
 	manager                     *SingBoxManager
 	logger                      *Logger
 	proxyOpMu                   sync.Mutex
+	selectionRequestMu          sync.Mutex
+	selectionRequestSeq         uint64
+	operationEpoch              atomic.Uint64
+	dnsChecking                 atomic.Bool
 	coreUpdateMu                sync.Mutex
 	ruleUpdateMu                sync.Mutex
 	proxyResumeMu               sync.Mutex
@@ -773,10 +779,9 @@ func (a *App) State() (result RuntimeState) {
 	defer a.recoverState("读取运行状态", &result)
 	state := PersistState{Settings: defaultSettings(), Groups: defaultGroups()}
 	if a.store != nil {
-		state = a.store.Snapshot()
+		state = a.store.displaySnapshot()
 	}
 	nodes, groups, traffic := a.withTraffic(state.Nodes, state.Groups, state.SelectedID)
-	nodes = nodesForState(nodes)
 	configMode, tunActive, tunStatus := a.runtimeStateConfigInfo(state)
 	latestCoreVersion, coreUpdateAvailable := a.coreUpdateStatus()
 	var appLatestVersion string
@@ -790,6 +795,9 @@ func (a *App) State() (result RuntimeState) {
 		}
 	}
 	healthStatus, healthTitle, healthMessage, healthSeq := a.currentNetworkHealth()
+	if healthStatus == "unconfirmed" {
+		state.SelectedID = ""
+	}
 	exitIP, exitCountry, exitMismatch := a.currentExitInfo()
 	return RuntimeState{
 		Running:              a.manager != nil && a.manager.Running(),
@@ -885,9 +893,7 @@ func (a *App) cacheTunStatus(configMode ConfigMode, active bool, status string) 
 	return configMode, active, status
 }
 
-func (a *App) withTraffic(nodes []Node, groups []NodeGroup, selectedID string) ([]Node, []NodeGroup, TrafficSnapshot) {
-	resultNodes := append([]Node{}, nodes...)
-	resultGroups := append([]NodeGroup{}, groups...)
+func (a *App) withTraffic(resultNodes []Node, resultGroups []NodeGroup, selectedID string) ([]Node, []NodeGroup, TrafficSnapshot) {
 	traffic := a.currentTrafficSnapshot()
 	if selectedID == "" {
 		return resultNodes, resultGroups, traffic
@@ -931,6 +937,11 @@ func (a *App) recordTrafficDelta(selectedID string, selectedGroupID string, traf
 	}
 	a.trafficMu.Lock()
 	defer a.trafficMu.Unlock()
+	if a.store != nil {
+		if id, group := a.store.TrafficTarget(); id != selectedID || group != selectedGroupID {
+			return 0, 0
+		}
+	}
 	a.trafficSnapshot = traffic
 	if a.traffic.NodeID != selectedID || a.traffic.GroupID != selectedGroupID ||
 		traffic.UploadTotal < a.traffic.UploadTotal || traffic.DownloadTotal < a.traffic.DownloadTotal {
@@ -955,21 +966,6 @@ func (a *App) recordTrafficDelta(selectedID string, selectedGroupID string, traf
 	a.traffic.UploadTotal = traffic.UploadTotal
 	a.traffic.DownloadTotal = traffic.DownloadTotal
 	return uploadDelta, downloadDelta
-}
-
-func (a *App) recordTrafficInMemory() (TrafficSnapshot, bool) {
-	if a.store == nil || a.manager == nil || !a.manager.Running() {
-		return TrafficSnapshot{}, false
-	}
-	traffic, err := a.manager.TrafficSnapshot()
-	if err != nil {
-		return TrafficSnapshot{}, false
-	}
-	selectedID, selectedGroupID := a.store.TrafficTarget()
-	if selectedID != "" {
-		a.recordTrafficDelta(selectedID, selectedGroupID, traffic)
-	}
-	return traffic, true
 }
 
 func (a *App) persistTraffic() {
@@ -1670,6 +1666,10 @@ func (a *App) DeleteGroup(id string) (err error) {
 }
 
 func (a *App) SelectNode(id string) (err error) {
+	return a.SelectNodeRequest(id, 0)
+}
+
+func (a *App) SelectNodeRequest(id string, seq uint64) (err error) {
 	defer a.recoverError("选择节点", &err)
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -1678,34 +1678,43 @@ func (a *App) SelectNode(id string) (err error) {
 	if a.store == nil {
 		return errors.New("配置存储未初始化")
 	}
-	a.preemptBackgroundChecks()
-	state := a.store.Snapshot()
-	if _, ok := findSelectedNode(state.Nodes, id); !ok {
-		return errors.New("节点不存在")
+	start := time.Now()
+	a.selectionRequestMu.Lock()
+	if seq != 0 && seq <= a.selectionRequestSeq {
+		a.selectionRequestMu.Unlock()
+		return errors.New("已收到更新的节点选择")
 	}
-	if !shouldRunProxy(state.Settings) {
-		if err := a.store.SelectNode(id); err != nil {
-			return err
+	if seq != 0 {
+		a.selectionRequestSeq = seq
+	}
+	epoch := a.preemptBackgroundChecks()
+	a.selectionRequestMu.Unlock()
+	for !a.proxyOpMu.TryLock() {
+		if seq != 0 && epoch != a.operationEpoch.Load() {
+			return errors.New("已取消过期的节点选择")
 		}
-		a.clearNetworkHealth()
-		a.logger.Info("已选择节点（代理未运行）：%s", selectedNodeLogName(state.Nodes, id))
-		a.emitState()
-		return nil
-	}
-	if a.manager == nil {
-		return errors.New("内核管理器未初始化")
-	}
-	if !a.lockProxyOperation(saveSettingsLockTimeout) {
-		return errors.New("代理正在执行其他操作，节点未切换，请稍后重试")
+		if time.Since(start) >= saveSettingsLockTimeout {
+			return errProxyOperationBusy
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	defer a.proxyOpMu.Unlock()
+	if seq != 0 && epoch != a.operationEpoch.Load() {
+		return errors.New("已取消过期的节点选择")
+	}
 	if a.isQuitting() {
 		return errors.New("软件正在退出，节点未切换")
 	}
-	return a.selectNodeLocked(id)
+	a.cancelBackgroundChecks()
+	wait := time.Since(start)
+	err = a.selectNodeLocked(id, nil)
+	if a.logger != nil && time.Since(start) > 300*time.Millisecond {
+		a.logger.Info("节点切换耗时：请求=%d，等锁=%dms，总计=%dms", seq, wait.Milliseconds(), time.Since(start).Milliseconds())
+	}
+	return err
 }
 
-func (a *App) selectNodeLocked(id string) error {
+func (a *App) selectNodeLocked(id string, validate func() error) error {
 	state := a.store.Snapshot()
 	node, ok := findSelectedNode(state.Nodes, id)
 	if !ok {
@@ -1720,16 +1729,21 @@ func (a *App) selectNodeLocked(id string) error {
 		a.emitState()
 		return nil
 	}
+	if a.manager == nil {
+		return errors.New("内核管理器未初始化")
+	}
 	if !a.manager.Running() {
+		if validate != nil {
+			return errors.New("内核已停止，取消自动切换")
+		}
 		if err := a.store.SelectNode(id); err != nil {
 			return err
 		}
 		a.clearNetworkHealth()
 		if err := a.startLocked(); err != nil {
 			a.logger.Error("切换节点并启动内核失败：%v", err)
-			return err
+			return errors.Join(err, a.store.RestoreSelectedNode(state.SelectedID))
 		}
-		a.refreshEnvironmentOnSwitch(true)
 		a.logger.Info("节点切换已拉起内核：%s", selectedNodeLogName(state.Nodes, id))
 		return nil
 	}
@@ -1738,43 +1752,49 @@ func (a *App) selectNodeLocked(id string) error {
 		return errors.New("所选节点缺少出站标识")
 	}
 
-	trafficSnap, hasTraffic := a.recordTrafficInMemory()
 	prevNode, _ := findSelectedNode(state.Nodes, state.SelectedID)
-	reloaded := false
-	if !a.manager.RuntimeHasOutbound(selectedTag) || needsRuntimeReloadForNodeSwitch(state, prevNode, node) {
-		reloaded = true
-		if err := a.reloadRuntimeForSelectedNode(state, id, selectedTag); err != nil {
-			a.logger.Error("节点切换失败，继续使用原节点：%v", err)
-			return err
+	reloaded := !a.manager.RuntimeHasOutbound(selectedTag) || needsRuntimeReloadForNodeSwitch(state, prevNode, node)
+	commit := func() error {
+		if validate != nil {
+			if err := validate(); err != nil {
+				return err
+			}
 		}
-	} else if err := switchOutboundThenCommit(
-		selectedTag,
-		a.manager.CurrentOutbound,
-		a.manager.SelectOutboundVerified,
-		func() error { return a.store.SelectNode(id) },
-	); err != nil {
-		a.logger.Error("节点切换失败，继续使用原节点：%v", err)
+		return a.store.SelectNode(id)
+	}
+	var err error
+	if reloaded {
+		a.persistTraffic()
+		err = a.reloadRuntimeForSelectedNode(state, id, selectedTag, commit)
+	} else {
+		err = switchOutboundThenCommit(selectedTag, a.manager.CurrentOutbound, a.manager.SelectOutboundVerified, commit)
+	}
+	if err != nil {
+		a.logger.Error("节点切换失败：%v", err)
+		if !a.manager.Running() {
+			return errors.Join(errSelectionUnknown, err)
+		}
+		if actual, readErr := a.manager.CurrentOutbound(); readErr != nil || actual != nodeOutboundTag(prevNode) {
+			a.clearExitInfo()
+			a.setNetworkHealth("unconfirmed", "出站待核实", "未确认当前节点，正在等待内核回读", false)
+			return errors.Join(errSelectionUnknown, err)
+		}
+		if reloaded {
+			a.initTrafficBaseline(state.SelectedID, state.Nodes)
+		}
+		if validate == nil {
+			a.checkSelectedExit(state)
+		}
 		return err
 	}
-	a.resetTrafficTracking()
-	state = a.store.Snapshot()
-	if !reloaded && hasTraffic {
-		a.initTrafficBaselineWithSnapshot(id, state.Nodes, trafficSnap)
-	} else {
+	state.SelectedID = id
+	if reloaded {
 		a.initTrafficBaseline(id, state.Nodes)
+	} else {
+		a.handoffTraffic(id, node.GroupID)
+		a.manager.queueSelectedDefault(selectedTag)
 	}
-	if a.store != nil {
-		safeGo(a.logger, "保存流量统计", func() {
-			if err := a.store.FlushTraffic(); err != nil && a.logger != nil {
-				a.logger.Error("保存流量统计失败：%v", err)
-			}
-		})
-	}
-	a.markTunConnectivityHealthy(state.Settings)
-	a.clearNetworkHealth()
-	a.manager.SyncSelectedDefault(selectedTag)
-	a.refreshEnvironmentOnSwitch(reloaded || effectiveTun(state.Settings) || state.Settings.FakeDNS)
-	a.verifyActiveExitIPAsync(id, node, state.Settings.MixedPort)
+	a.checkSelectedExit(state)
 	a.logger.Info("节点切换已确认：%s (%s)", selectedNodeLogName(state.Nodes, id), selectedTag)
 	a.emitState()
 	return nil
@@ -1796,10 +1816,10 @@ func needsRuntimeReloadForNodeSwitch(state PersistState, prevNode, nextNode Node
 	return false
 }
 
-func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, selectedTag string) error {
+func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, selectedTag string, commit func() error) error {
 	next := previous
 	next.SelectedID = id
-	a.logger.Info("运行内核尚未加载所选节点，正在同步节点配置：%s", selectedNodeLogName(next.Nodes, id))
+	a.logger.Info("所选节点需要重载运行配置：%s", selectedNodeLogName(next.Nodes, id))
 	a.enableTunKillSwitchIfConfigured(next.Settings)
 	rollback := func(stepDesc string, cause error) error {
 		restoreErr := a.manager.Restart(previous, effectiveTun(previous.Settings))
@@ -1818,7 +1838,7 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 				msg,
 				true,
 			)
-			return fmt.Errorf("%s：%v；恢复原节点代理失败：%w", stepDesc, cause, restoreErr)
+			return fmt.Errorf("%w：%s：%v；恢复原节点代理失败：%w", errSelectionUnknown, stepDesc, cause, restoreErr)
 		}
 		a.syncAlwaysOnWFPKillSwitch(previous.Settings)
 		_ = disableKillSwitch(a.root, a.logger)
@@ -1833,8 +1853,8 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 			return rollback("同步后节点确认失败", switchErr)
 		}
 	}
-	if err := a.store.SelectNode(id); err != nil {
-		return rollback("保存所选节点失败", err)
+	if err := commit(); err != nil {
+		return rollback("确认或保存所选节点失败", err)
 	}
 	a.syncAlwaysOnWFPKillSwitch(next.Settings)
 	_ = disableKillSwitch(a.root, a.logger)
@@ -1866,19 +1886,22 @@ func switchOutboundThenCommit(
 		return fmt.Errorf("读取 sing-box 当前出站节点失败：%w", err)
 	}
 	previousTag = strings.TrimSpace(previousTag)
+	if previousTag == "" {
+		return errors.New("内核未返回当前出站，无法安全切换")
+	}
 	if previousTag != targetTag {
 		if err := selectOutbound(targetTag); err != nil {
 			return fmt.Errorf("sing-box Clash API 切换失败：%w", err)
 		}
 	}
 	if err := commit(); err != nil {
-		if previousTag != "" && previousTag != targetTag {
+		if previousTag != targetTag {
 			if rollbackErr := selectOutbound(previousTag); rollbackErr != nil {
-				return fmt.Errorf("保存所选节点失败：%v；回滚实际出站节点失败：%w", err, rollbackErr)
+				return fmt.Errorf("%w：确认或保存所选节点失败：%w；回滚实际出站节点失败：%w", errSelectionUnknown, err, rollbackErr)
 			}
-			return fmt.Errorf("保存所选节点失败，实际出站已回滚：%w", err)
+			return fmt.Errorf("确认或保存所选节点失败，实际出站已回滚：%w", err)
 		}
-		return fmt.Errorf("保存所选节点失败：%w", err)
+		return fmt.Errorf("确认或保存所选节点失败：%w", err)
 	}
 	return nil
 }
@@ -2856,23 +2879,20 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 			a.logger.Info("运行中设置已保存并重启内核生效：模式=%s，系统代理=%v，TUN=%v", settings.Mode, settings.SystemProxy, settings.Tun)
 		} else {
 			if current.Mode != settings.Mode {
-				if err := a.manager.SetMode(settings.Mode); err != nil {
+				if err := a.switchRunningMode(settings.Mode, state.SelectedID); err != nil {
 					a.logger.Error("Clash API 切换模式失败，尝试重启同步：%v", err)
+					restartNeeded = true
 					if err := a.manager.Restart(state, false); err != nil {
 						a.logger.Error("模式切换后重启内核失败：%v", err)
 						return a.rollbackSettingsAfterApplyFailure(previousState, err)
 					}
-				} else if err := a.manager.CloseConnections(); err != nil {
-					a.logger.Error("切换模式后清理旧连接失败，尝试重启同步：%v", err)
-					if err := a.manager.Restart(state, false); err != nil {
-						a.logger.Error("清理旧连接失败后重启内核失败：%v", err)
-						return a.rollbackSettingsAfterApplyFailure(previousState, err)
-					}
-				} else {
-					a.logger.Info("切换模式后已清理旧连接以立即生效")
 				}
 				if err := a.manager.ValidateRuntimeSettings(settings); err != nil {
+					if restartNeeded {
+						return a.rollbackSettingsAfterApplyFailure(previousState, err)
+					}
 					a.logger.Error("模式切换校验失败，尝试重启同步：%v", err)
+					restartNeeded = true
 					if err := a.manager.Restart(state, effectiveTun(settings)); err != nil {
 						a.logger.Error("模式切换校验失败后重启内核失败：%v", err)
 						return a.rollbackSettingsAfterApplyFailure(previousState, err)
@@ -2883,17 +2903,18 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 					}
 				}
 			}
-			a.logger.Info("运行中设置已保存并通过 Clash API 生效：模式=%s，系统代理=%v", settings.Mode, settings.SystemProxy)
+			a.logger.Info("运行中设置已保存并完成校验：模式=%s，系统代理=%v，已重启=%v", settings.Mode, settings.SystemProxy, restartNeeded)
 		}
 		a.syncAlwaysOnWFPKillSwitch(settings)
 		_ = disableKillSwitch(a.root, a.logger)
-		a.markTunConnectivityHealthy(settings)
-		a.clearNetworkHealth()
-		a.refreshEnvironmentOnSwitch(restartNeeded || current.Mode != settings.Mode || current.SystemProxy != settings.SystemProxy || effectiveTun(settings) || settings.FakeDNS)
-		if restartNeeded {
-			if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
-				a.verifyActiveExitIPAsync(state.SelectedID, node, settings.MixedPort)
+		if restartNeeded || current.Mode != settings.Mode || current.SystemProxy != settings.SystemProxy {
+			if !restartNeeded && current.Mode != settings.Mode && (effectiveTun(settings) || settings.FakeDNS) {
+				if err := a.manager.FlushDNS(); err != nil {
+					a.logger.Error("模式切换后刷新内核 DNS 失败：%v", err)
+				}
+				flushWindowsDNSCache(a.logger)
 			}
+			a.checkSelectedExit(state)
 		}
 		a.emitState()
 		return nil
@@ -2942,13 +2963,8 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		}
 		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		_ = disableKillSwitch(a.root, a.logger)
-		a.markTunConnectivityHealthy(state.Settings)
-		a.clearNetworkHealth()
 		a.initTrafficBaseline(state.SelectedID, state.Nodes)
-		a.refreshEnvironmentOnSwitch(shouldRunProxy(state.Settings) || state.Settings.FakeDNS)
-		if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
-			a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
-		}
+		a.checkSelectedExit(state)
 		a.logger.Info("代理入口已开启，代理已自动启动")
 		safeGo(a.logger, "代理开启后检查更新", a.onProxyStarted)
 	} else {
@@ -3065,8 +3081,7 @@ func (a *App) restoreProxyState(previous PersistState) error {
 	a.syncAlwaysOnWFPKillSwitch(previous.Settings)
 	_ = disableKillSwitch(a.root, a.logger)
 	a.initTrafficBaseline(previous.SelectedID, previous.Nodes)
-	a.markTunConnectivityHealthy(previous.Settings)
-	a.clearNetworkHealth()
+	a.checkSelectedExit(previous)
 	if a.logger != nil {
 		a.logger.Info("已恢复切换前代理状态：模式=%s，系统代理=%v，TUN=%v", previous.Settings.Mode, previous.Settings.SystemProxy, previous.Settings.Tun)
 	}
@@ -3233,8 +3248,8 @@ func (a *App) applyRuntimeSelectedNode(state PersistState, reason string) error 
 		}
 	}
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
-	a.manager.SyncSelectedDefault(selectedTag)
-	a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
+	a.manager.queueSelectedDefault(selectedTag)
+	a.checkSelectedExit(state)
 	a.logger.Info("%s：已快速切换到节点：%s (%s)", reason, node.Name, selectedTag)
 	return nil
 }
@@ -3321,6 +3336,7 @@ func (a *App) syncRuntimeNodeList(previous, state PersistState, reason string) e
 			return err
 		}
 		a.initTrafficBaseline(state.SelectedID, state.Nodes)
+		a.checkSelectedExit(state)
 		a.logger.Info("%s完成，外部代理入口已写入并回读验证", reason)
 		return nil
 	}
@@ -3333,12 +3349,7 @@ func (a *App) syncRuntimeNodeList(previous, state PersistState, reason string) e
 		return err
 	}
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
-	if previous.SelectedID != state.SelectedID {
-		a.refreshEnvironmentOnSwitch(effectiveTun(settings) || settings.FakeDNS)
-		if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
-			a.verifyActiveExitIPAsync(state.SelectedID, node, settings.MixedPort)
-		}
-	}
+	a.checkSelectedExit(state)
 	a.logger.Info("%s完成", reason)
 	return nil
 }
@@ -3383,6 +3394,7 @@ func (a *App) confirmTunAdminRestart(settings Settings) error {
 
 func (a *App) RestartTunAsAdmin(settings Settings) (err error) {
 	defer a.recoverError("管理员重启启用 TUN", &err)
+	a.preemptBackgroundChecks()
 	if err := func() error {
 		if !a.lockProxyOperation(saveSettingsLockTimeout) {
 			return errProxyOperationBusy
@@ -3425,11 +3437,8 @@ func (a *App) RestartTunAsAdmin(settings Settings) (err error) {
 				return rollback(fmt.Errorf("切换 TUN 前关闭系统代理失败：%w", err))
 			}
 		}
-		if !waitTCPPortFreeStrict("127.0.0.1", settings.MixedPort, 5*time.Second) {
-			return rollback(fmt.Errorf("切换 TUN 前本地代理端口 %d 未释放", settings.MixedPort))
-		}
-		if !waitTCPPortFreeStrict("127.0.0.1", clashAPIPort, 5*time.Second) {
-			return rollback(fmt.Errorf("切换 TUN 前内核控制端口 %d 未释放", clashAPIPort))
+		if err := waitProxyPortsFree([]int{settings.MixedPort, clashAPIPort}, 5*time.Second); err != nil {
+			return rollback(fmt.Errorf("切换 TUN 前端口未释放：%w", err))
 		}
 		if err := restartAsAdmin(adminRestartArg + " " + adminTunHandoffArg); err != nil {
 			return rollback(err)
@@ -3514,16 +3523,6 @@ func sameProxyMapGroupIDs(current, next Settings) bool {
 		}
 	}
 	return true
-}
-
-func waitTCPPortFree(host string, port int, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if isTCPPortFree(host, port) {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
 }
 
 func (a *App) UpdateCore() (result map[string]string, err error) {
@@ -3748,13 +3747,8 @@ func (a *App) startLocked() error {
 	}
 	a.syncAlwaysOnWFPKillSwitch(state.Settings)
 	_ = disableKillSwitch(a.root, a.logger)
-	a.markTunConnectivityHealthy(state.Settings)
-	a.clearNetworkHealth()
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
-	a.refreshEnvironmentOnSwitch(shouldRunProxy(state.Settings) || state.Settings.FakeDNS)
-	if node, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
-		a.verifyActiveExitIPAsync(state.SelectedID, node, state.Settings.MixedPort)
-	}
+	a.checkSelectedExit(state)
 	a.emitState()
 	safeGo(a.logger, "代理开启后检查更新", a.onProxyStarted)
 	return nil
@@ -3890,6 +3884,7 @@ func (a *App) startProxyHealthWatcher() {
 		for {
 			select {
 			case <-ticker.C:
+				a.scheduleDNSHealth()
 				a.ensureProxyHealthAsync("定时自检")
 			case <-ctx.Done():
 				return
@@ -3937,18 +3932,25 @@ func (a *App) ensureProxyHealth(reason string) {
 	if a == nil || a.store == nil || a.manager == nil {
 		return
 	}
+	if !a.proxyOpMu.TryLock() {
+		return
+	}
+	ctx, cancelProbe := a.registerProbeContext()
+	defer cancelProbe()
 	state := a.store.Snapshot()
+	pid := a.manager.CurrentPID()
+	a.proxyOpMu.Unlock()
 	normalizeSettings(&state.Settings)
 	if !shouldRunProxy(state.Settings) || !stateHasSelectedNode(state) {
-		if !a.isQuitting() && a.proxyOpMu.TryLock() {
+		if ctx.Err() == nil && !a.isQuitting() && a.proxyOpMu.TryLock() {
 			latest := a.store.Snapshot()
 			normalizeSettings(&latest.Settings)
 			if !shouldRunProxy(latest.Settings) && !a.manager.Running() {
 				a.disableAllKillSwitches()
+				a.clearNetworkHealth()
 			}
 			a.proxyOpMu.Unlock()
 		}
-		a.clearNetworkHealth()
 		return
 	}
 	if a.isQuitting() {
@@ -3981,15 +3983,12 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
-	ctx, cancelProbe := a.registerProbeContext()
-	defer cancelProbe()
-
 	if runtime.GOOS == "windows" && state.Settings.SystemProxy {
 		issue, err := systemProxyConfigurationIssueForPort(state.Settings.MixedPort)
 		if err == nil && issue != "" && a.proxyOpMu.TryLock() {
 			latest := a.store.Snapshot()
 			normalizeSettings(&latest.Settings)
-			if latest.Settings.SystemProxy && a.manager.Running() {
+			if latest.Settings.SystemProxy && a.probeCurrent(ctx, pid, state.SelectedID) && latest.Settings.MixedPort == state.Settings.MixedPort {
 				a.logger.Error("系统代理入口配置被清空或覆盖：%s，正在重新同步", issue)
 				if syncErr := EnableSystemProxy(latest.Settings.MixedPort); syncErr != nil {
 					a.logger.Error("重新同步系统代理失败：%v", syncErr)
@@ -4031,7 +4030,7 @@ func (a *App) ensureProxyHealth(reason string) {
 			}
 			latest := a.store.Snapshot()
 			normalizeSettings(&latest.Settings)
-			if !a.isQuitting() && shouldRunProxy(latest.Settings) && effectiveTun(latest.Settings) && a.manager.Running() {
+			if a.probeCurrent(ctx, pid, state.SelectedID) && shouldRunProxy(latest.Settings) && effectiveTun(latest.Settings) {
 				a.enableTunKillSwitchIfConfigured(latest.Settings)
 				msg := fmt.Sprintf("检测到 TUN 未保持接管状态（%s）。请点击「立即重启内核」恢复。", tunReadyMessage(lastCode))
 				if isFullLeakLockActive(latest.Settings) {
@@ -4049,52 +4048,20 @@ func (a *App) ensureProxyHealth(reason string) {
 		}
 	}
 
-	if selectedNode, ok := findSelectedNode(state.Nodes, state.SelectedID); ok {
-		if wantTag := nodeOutboundTag(selectedNode); wantTag != "" {
-			if actualTag, curErr := a.manager.CurrentOutbound(); curErr == nil && actualTag != "" && actualTag != wantTag && a.proxyOpMu.TryLock() {
-				latest := a.store.Snapshot()
-				normalizeSettings(&latest.Settings)
-				if a.manager.Running() && shouldRunProxy(latest.Settings) {
-					if latestNode, latestOK := findSelectedNode(latest.Nodes, latest.SelectedID); latestOK {
-						latestTag := nodeOutboundTag(latestNode)
-						if latestTag != "" && actualTag != latestTag {
-							if syncErr := a.manager.SelectOutboundReliable(latestTag); syncErr == nil {
-								a.manager.SyncSelectedDefault(latestTag)
-								if a.logger != nil {
-									a.logger.Info("【自检纠偏】检测到内核出站为 %s，已自动纠正回当前节点 %s (%s)", actualTag, selectedNodeLogName(latest.Nodes, latest.SelectedID), latestTag)
-								}
-								a.refreshEnvironmentOnSwitch(false)
-								a.verifyActiveExitIPAsync(latest.SelectedID, latestNode, latest.Settings.MixedPort)
-							}
-						}
-					}
-				}
-				a.proxyOpMu.Unlock()
-			}
-		}
-	}
-	if ctx.Err() != nil {
+	if !a.ensureSelectedOutbound(ctx, pid, state) {
 		return
-	}
-	if a.getDirectDNSChecker().HasForceReselect() {
-		if a.ensureDirectDNSHealth() {
-			return
-		}
 	}
 
 	if !state.Settings.SystemProxy && !effectiveTun(state.Settings) && state.Settings.ProxyMap && !state.Settings.ProxyMapDetour {
-		if healthErr := a.manager.HealthCheck(state.Settings); healthErr == nil {
-			if !a.isQuitting() && a.proxyOpMu.TryLock() {
-				latest := a.store.Snapshot()
-				normalizeSettings(&latest.Settings)
-				if shouldRunProxy(latest.Settings) && a.manager.Running() {
-					a.syncAlwaysOnWFPKillSwitch(latest.Settings)
-				}
-				a.proxyOpMu.Unlock()
-			}
+		healthErr := a.manager.HealthCheck(state.Settings)
+		if !a.lockProbeResult(ctx, pid, state.SelectedID) {
+			return
+		}
+		defer a.proxyOpMu.Unlock()
+		if healthErr == nil {
+			a.syncAlwaysOnWFPKillSwitch(state.Settings)
 			a.markTunConnectivityHealthy(state.Settings)
 			a.clearNetworkHealth()
-			a.ensureDirectDNSHealth()
 			return
 		} else {
 			a.healthMu.Lock()
@@ -4114,25 +4081,19 @@ func (a *App) ensureProxyHealth(reason string) {
 	}
 
 	delayMS, probeErr := a.manager.testNodeDelayViaClashAPIContext(ctx, "proxy", "", 3500*time.Millisecond)
-	if ctx.Err() != nil {
+	if !a.lockProbeResult(ctx, pid, state.SelectedID) {
 		return
 	}
 	if probeErr == nil {
-		if !a.isQuitting() && a.proxyOpMu.TryLock() {
-			latest := a.store.Snapshot()
-			normalizeSettings(&latest.Settings)
-			if shouldRunProxy(latest.Settings) && a.manager.Running() {
-				a.syncAlwaysOnWFPKillSwitch(latest.Settings)
-			}
-			a.proxyOpMu.Unlock()
-		}
+		defer a.proxyOpMu.Unlock()
+		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		_, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, true)
 		a.setCircuitBreakerActive(false, "")
 		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
 			a.setNetworkHealth(
 				"degraded",
 				fmt.Sprintf("节点连接不稳定 (近期 %d/%d 次探测失败)", windowFails, windowLen),
-				"当前节点存在间歇性断流或中转丢包，已保留当前出口不强制切换；如持续卡顿建议切换节点或开启故障自动切换。",
+				"出网探测间歇失败，尚未确定故障位置。",
 				false,
 			)
 		} else if delayMS > proxyDegradedDelayThresholdMS {
@@ -4143,45 +4104,51 @@ func (a *App) ensureProxyHealth(reason string) {
 				false,
 			)
 		} else {
-			a.clearNetworkHealth()
+			a.setNetworkHealth("verified", "出网正常", "", false)
 		}
-		a.ensureDirectDNSHealth()
 		return
 	}
 
 	fails, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, false)
 	severeFlapping := windowLen >= proxyProbeSevereMinSamples && windowFails >= proxyProbeSevereFailCount
 	if fails < proxyHealthFailThreshold && !severeFlapping {
+		defer a.proxyOpMu.Unlock()
 		if a.logger != nil {
-			a.logger.Info("%s：代理出网探测第 %d/%d 次波动，保持当前接管状态不切换：%v", reason, fails, proxyHealthFailThreshold, probeErr)
+			a.logger.Info("%s：出网异常分值 %d/%d，近期失败 %d/%d：%v", reason, fails, proxyHealthFailThreshold, windowFails, windowLen, probeErr)
 		}
 		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
 			a.setNetworkHealth(
 				"degraded",
 				fmt.Sprintf("节点连接不稳定 (近期 %d/%d 次探测失败)", windowFails, windowLen),
-				"当前节点存在间歇性断流或中转丢包，已保留当前出口不强制切换；如持续卡顿建议切换节点或开启故障自动切换。",
+				"出网探测间歇失败，尚未确定故障位置。",
 				false,
 			)
+		} else {
+			a.setNetworkHealth("degraded", "出网待复核", "最近一次探测失败，等待复测", false)
 		}
 		return
 	}
 
-	if !checkLocalPhysicalConnectivity() {
-		offlineMsg := "检测到电脑本地 Wi-Fi / 有线宽带无法连通外网，非代理软件故障。请检查本机网络连接。"
+	a.proxyOpMu.Unlock()
+	physicalOK := checkLocalPhysicalConnectivity()
+	if !a.probeCurrent(ctx, pid, state.SelectedID) {
+		return
+	}
+	if !physicalOK {
+		if !a.lockProbeResult(ctx, pid, state.SelectedID) {
+			return
+		}
+		defer a.proxyOpMu.Unlock()
+		offlineMsg := "物理接口探测与代理出网均未通过，请检查本机网络、DNS 和路由。"
 		if isFullLeakLockActive(state.Settings) {
-			offlineMsg = "检测到电脑本地 Wi-Fi / 有线宽带无法连通外网，非代理软件故障。防漏保护仍生效，请检查本机网络连接。"
+			offlineMsg += "防漏保护仍生效。"
 		}
 		a.setNetworkHealth(
 			"local_offline",
-			"本机物理网络已断开",
+			"本地网络探测异常",
 			offlineMsg,
 			true,
 		)
-		return
-	}
-
-	// 本机物理网络连通但代理连续不可达时，优先检测是否因切换 Wi-Fi / 休眠唤醒导致直连 DNS 失效并自动切换恢复
-	if a.ensureDirectDNSHealth() {
 		return
 	}
 
@@ -4192,32 +4159,36 @@ func (a *App) ensureProxyHealth(reason string) {
 		}
 		if failoverErr == nil {
 			a.logger.Info("【自动切换】已自动替换为同分组可用节点：%s", switchedName)
-			a.markTunConnectivityHealthy(state.Settings)
-			a.clearNetworkHealth()
-			a.refreshEnvironmentOnSwitch(true)
+			return
+		}
+		if errors.Is(failoverErr, errSelectionUnknown) {
 			return
 		}
 		a.logger.Error("【自动切换】当前无可用备选节点：%v", failoverErr)
 	}
 
+	if !a.lockProbeResult(ctx, pid, state.SelectedID) {
+		return
+	}
+	defer a.proxyOpMu.Unlock()
 	if fails < proxyHealthFailThreshold {
 		// 严重间歇丢包但尚未完全断死（偶有探测通过）且未启用/无可用自动切换时，展示显著降级提示但不反复弹硬故障模态框
 		a.setNetworkHealth(
 			"degraded",
-			fmt.Sprintf("节点严重丢包/断流 (近期 %d/%d 次探测失败)", windowFails, windowLen),
-			fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 持续高频断流（%v），建议立即手动切换其他节点。", selectedNodeLogName(state.Nodes, state.SelectedID), probeErr),
+			fmt.Sprintf("出网波动 (近期 %d/%d 次探测失败)", windowFails, windowLen),
+			fmt.Sprintf("本地探测部分通过，代理出网不稳定：%v", probeErr),
 			false,
 		)
 		return
 	}
 
-	nodeDownMsg := fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr)
+	nodeDownMsg := fmt.Sprintf("本地探测部分通过，代理出网近期失败 %d/%d（%v）。请检查 DNS、内核和节点。", windowFails, windowLen, probeErr)
 	if isFullLeakLockActive(state.Settings) {
-		nodeDownMsg = fmt.Sprintf("本机物理网络正常，但当前节点 [%s] 连续 %d 次探测无响应（%v）。为避免真实环境暴露，已保持断网防漏锁定，请手动切换其他节点或重启内核。", selectedNodeLogName(state.Nodes, state.SelectedID), fails, probeErr)
+		nodeDownMsg += "防漏保护仍生效。"
 	}
 	a.setNetworkHealth(
 		"node_down",
-		"当前节点无法连接"+leakLockTitleSuffix(state.Settings),
+		"代理出网异常"+leakLockTitleSuffix(state.Settings),
 		nodeDownMsg,
 		true,
 	)
@@ -4488,6 +4459,9 @@ func (a *App) autoFailoverWithPreempt(ctx context.Context, state PersistState, t
 		switched, err := a.commitAutoFailoverCandidate(ctx, state.SelectedID, w.node)
 		if err != nil {
 			a.logger.Error("【自动切换】尝试切换至同分组候选节点 [%s] 失败：%v", w.node.Name, err)
+			if errors.Is(err, errSelectionUnknown) || ctx.Err() != nil {
+				return "", err
+			}
 			continue
 		}
 		if !switched {
@@ -4524,17 +4498,20 @@ func (a *App) commitAutoFailoverCandidate(ctx context.Context, expectedSelectedI
 	if !latest.Settings.AutoFailover || latest.SelectedID != expectedSelectedID || !shouldRunProxy(latest.Settings) {
 		return false, nil
 	}
-	if err := a.selectNodeLocked(candidate.ID); err != nil {
-		return true, err
-	}
-	_ = a.manager.CloseConnections()
-	time.Sleep(200 * time.Millisecond)
-	if err := verifyLocalProxyConnectivity(latest.Settings.MixedPort, 2500*time.Millisecond); err != nil {
-		// 校验失败时回滚回原节点 ID，避免下一候选节点误判为“用户手动切节点”而提前中止
-		_ = a.selectNodeLocked(expectedSelectedID)
-		return true, err
-	}
-	return true, nil
+	return true, a.selectNodeLocked(candidate.ID, func() error {
+		probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		if _, err := a.manager.testNodeDelayViaClashAPIContext(probeCtx, "proxy", "", 2*time.Second); err != nil {
+			return err
+		}
+		if err := verifyProxyURLsContext(probeCtx, latest.Settings.MixedPort, 2500*time.Millisecond, tunConnectivityProbeURLs); err != nil {
+			return err
+		}
+		if actual, err := a.manager.CurrentOutbound(); err != nil || actual != nodeOutboundTag(candidate) {
+			return errors.New("候选节点验证后内核出站未确认")
+		}
+		return probeCtx.Err()
+	})
 }
 
 func (a *App) Restart() (err error) {
@@ -4567,19 +4544,20 @@ func (a *App) Restart() (err error) {
 		a.logger.Error("自检重启代理失败：%v", err)
 		return err
 	}
-	a.syncAlwaysOnWFPKillSwitch(settings)
-	_ = disableKillSwitch(a.root, a.logger)
-	a.setCircuitBreakerActive(false, "")
-	a.clearNetworkHealth()
-	a.refreshEnvironmentOnSwitch(true)
 	a.logger.Info("自检重启代理完成")
 	return nil
 }
 
-func (a *App) preemptBackgroundChecks() {
+func (a *App) preemptBackgroundChecks() uint64 {
 	if a == nil {
-		return
+		return 0
 	}
+	epoch := a.operationEpoch.Add(1)
+	a.cancelBackgroundChecks()
+	return epoch
+}
+
+func (a *App) cancelBackgroundChecks() {
 	a.netHealthMu.Lock()
 	cancel := a.netHealthProbeCancel
 	a.netHealthProbeCancel = nil
@@ -4710,22 +4688,42 @@ func (a *App) verifyActiveExitIPAsync(nodeID string, node Node, mixedPort int) {
 	}
 	a.clearExitInfo()
 	ctx, cancelProbe := a.registerExitProbeContext()
+	pid := a.manager.CurrentPID()
 	safeGo(a.logger, "核验真实出口IP", func() {
 		defer cancelProbe()
 		if ctx.Err() != nil || !a.manager.Running() {
 			return
 		}
-		client, err := localMixedProxyHTTPClient(mixedPort, 5*time.Second)
+		// 查询 IP 的网站可能命中直连规则，不能用作节点出网成功的依据。
+		_, err := a.manager.testNodeDelayViaClashAPIContext(ctx, "proxy", "", 3500*time.Millisecond)
+		a.proxyOpMu.Lock()
+		if !a.probeCurrent(ctx, pid, nodeID) {
+			a.proxyOpMu.Unlock()
+			return
+		}
+		status, _, _, _ := a.currentNetworkHealth()
+		if status == "checking" {
+			if err != nil {
+				a.setNetworkHealth("degraded", "出网待复核", "出网验证未通过，等待定时复测", false)
+				a.logger.Info("出网验证未通过：%v", err)
+			} else {
+				a.setNetworkHealth("verified", "出网正常", "", false)
+			}
+		}
+		a.proxyOpMu.Unlock()
 		if err != nil || ctx.Err() != nil {
 			return
 		}
+		client, err := localMixedProxyHTTPClient(mixedPort, 5*time.Second)
+		if err != nil {
+			return
+		}
+		defer client.CloseIdleConnections()
 		ip, country, err := testOutboundInfoContext(ctx, client)
-		if err != nil || ctx.Err() != nil || strings.TrimSpace(ip) == "" {
+		if err != nil || strings.TrimSpace(ip) == "" || !a.lockProbeResult(ctx, pid, nodeID) {
 			return
 		}
-		if a.store != nil && a.store.Snapshot().SelectedID != nodeID {
-			return
-		}
+		defer a.proxyOpMu.Unlock()
 		expectedCode := detectNodeRegion(node)
 		actualCode := canonicalRegionCode(country)
 		mismatch := ""
@@ -4832,26 +4830,6 @@ func (a *App) hasTray() bool {
 	has := a.trayItems != nil
 	a.trayMu.Unlock()
 	return has
-}
-
-func (a *App) refreshEnvironmentOnSwitch(flushDNS bool) {
-	if a == nil {
-		return
-	}
-	manager := a.manager
-	logger := a.logger
-	safeGo(logger, "切换后立即刷新网络环境", func() {
-		if manager != nil && manager.Running() {
-			_ = manager.CloseConnections()
-			if flushDNS {
-				_ = manager.FlushDNS()
-			}
-		}
-		if flushDNS && runtime.GOOS == "windows" {
-			closeStaleFakeIPTCPConnections(logger)
-			flushWindowsDNSCache(logger)
-		}
-	})
 }
 
 func (a *App) handleUnexpectedCoreExit(exitErr error) {
@@ -5006,6 +4984,7 @@ func (a *App) handleNetworkInterfaceLost() {
 	}
 	invalidateDirectDNSCache()
 	a.getDirectDNSChecker().SetForceReselect()
+	a.scheduleDNSHealth()
 	a.scheduleResumeHealthChecks()
 }
 
@@ -5028,10 +5007,8 @@ func (a *App) onSystemResume() {
 	if a.ctx != nil {
 		wailsRuntime.EventsEmit(a.ctx, "system-resume")
 	}
-	if a.manager != nil && a.manager.Running() {
-		_ = a.manager.CloseConnections()
-	}
 	a.getDirectDNSChecker().SetForceReselect()
+	a.scheduleDNSHealth()
 	a.ensureProxyHealthAsync("系统恢复自检")
 	a.scheduleResumeHealthChecks()
 }
@@ -5135,20 +5112,12 @@ func (a *App) getDirectDNSChecker() *directDNSHealthChecker {
 	return a.directDNSChecker
 }
 
-func (a *App) ensureDirectDNSHealth() bool {
-	if a == nil || a.manager == nil || !a.manager.Running() {
-		return false
-	}
-	checker := a.getDirectDNSChecker()
-	return checker.CheckHealth()
-}
-
-func (a *App) restartForDirectDNS() error {
+func (a *App) restartForDirectDNS(server string) error {
 	state := a.store.Snapshot()
 	normalizeSettings(&state.Settings)
 	a.persistTraffic()
-	if err := a.manager.Restart(state, effectiveTun(state.Settings)); err != nil {
-		a.logger.Error("直连 DNS 重启失败：%v", err)
+	err := a.manager.restartWithDNS(state, effectiveTun(state.Settings), server)
+	if err != nil && !a.manager.Running() {
 		a.enableTunKillSwitchIfConfigured(state.Settings)
 		if !isFullLeakLockActive(state.Settings) {
 			_ = disableWFPKillSwitch(a.logger)
@@ -5164,11 +5133,10 @@ func (a *App) restartForDirectDNS() error {
 	}
 	a.syncAlwaysOnWFPKillSwitch(state.Settings)
 	_ = disableKillSwitch(a.root, a.logger)
-	a.markTunConnectivityHealthy(state.Settings)
-	a.clearNetworkHealth()
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
+	a.checkSelectedExit(state)
 	a.emitState()
-	return nil
+	return err
 }
 
 func (a *App) StartBatchTest(raws []string, options BatchTestOptions) (result BatchTestStartResult, err error) {

@@ -299,6 +299,10 @@ func waitTunReadyOrProcessExit(timeout time.Duration, done <-chan error) error {
 			time.Sleep(wait)
 		}
 	}
+	if last == "MISSING_ADAPTER" || last == "MISSING_DNS" ||
+		strings.HasPrefix(last, "ADAPTER_DOWN:") || strings.HasPrefix(last, "MISSING_ROUTE:") {
+		return fmt.Errorf("%w：%s", errTunNotReady, tunReadyMessage(last))
+	}
 	return errors.New(tunReadyMessage(last))
 }
 

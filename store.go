@@ -149,6 +149,23 @@ func (s *Store) Snapshot() PersistState {
 	return cloneState(s.state)
 }
 
+func (s *Store) displaySnapshot() PersistState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return PersistState{
+		Nodes:      nodesForState(s.state.Nodes),
+		Groups:     append([]NodeGroup{}, s.state.Groups...),
+		SelectedID: s.state.SelectedID,
+		Settings:   cloneSettings(s.state.Settings),
+	}
+}
+
+func (s *Store) settingsAndNodeName() (Settings, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneSettings(s.state.Settings), selectedNodeLogName(s.state.Nodes, s.state.SelectedID)
+}
+
 func (s *Store) TrafficTarget() (string, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -713,16 +730,19 @@ func cloneState(state PersistState) PersistState {
 	}
 	groups := make([]NodeGroup, len(state.Groups))
 	copy(groups, state.Groups)
-	settings := state.Settings
-	settings.AppProxyTargets = append([]AppProxyTarget(nil), state.Settings.AppProxyTargets...)
-	settings.ProxyMapGroupIDs = append([]string(nil), state.Settings.ProxyMapGroupIDs...)
-	settings.ExternalProxyEndpoints = append([]ExternalProxyEndpoint(nil), state.Settings.ExternalProxyEndpoints...)
 	return PersistState{
 		Nodes:      nodes,
 		Groups:     groups,
 		SelectedID: state.SelectedID,
-		Settings:   settings,
+		Settings:   cloneSettings(state.Settings),
 	}
+}
+
+func cloneSettings(settings Settings) Settings {
+	settings.AppProxyTargets = append([]AppProxyTarget(nil), settings.AppProxyTargets...)
+	settings.ProxyMapGroupIDs = append([]string(nil), settings.ProxyMapGroupIDs...)
+	settings.ExternalProxyEndpoints = append([]ExternalProxyEndpoint(nil), settings.ExternalProxyEndpoints...)
+	return settings
 }
 
 func (s *Store) normalizeLocked() map[string]string {
