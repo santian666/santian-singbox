@@ -239,7 +239,7 @@ func (a *App) checkSelectedExit(state PersistState) {
 type proxyPathResult struct {
 	delayMS                         int
 	selector, mixed, tunDNS, system error
-	mixedRetried                    bool
+	mixedFirstErr                   error
 }
 
 func (r proxyPathResult) outboundFailed() bool {
@@ -292,7 +292,7 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 		// 正常时只访问一个站点，失败后用剩余预算复核其他站点。
 		err := verifyProxyURLsContext(ctx, settings.MixedPort, timeout/2, tunConnectivityProbeURLs[2:])
 		if err != nil && ctx.Err() == nil {
-			result.mixedRetried = true
+			result.mixedFirstErr = err
 			err = verifyProxyURLsContext(ctx, settings.MixedPort, timeout, tunConnectivityProbeURLs[:2])
 		}
 		mixed <- err
@@ -341,8 +341,16 @@ func probeTunHosts(ctx context.Context, lookup func(context.Context, string, str
 		timeout = 3300 * time.Millisecond
 	}
 	lastErr := errors.New("虚拟网卡未返回有效地址")
-	for _, host := range hosts {
-		probe, cancel := context.WithTimeout(ctx, timeout)
+	for i, host := range hosts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// 短时复核也要给备用域名留出查询时间。
+		budget := timeout
+		if deadline, ok := ctx.Deadline(); ok && i+1 < len(hosts) {
+			budget = min(budget, time.Until(deadline)/time.Duration(len(hosts)-i))
+		}
+		probe, cancel := context.WithTimeout(ctx, budget)
 		ips, err := lookup(probe, "ip4", host)
 		cancel()
 		if err != nil {
@@ -366,21 +374,30 @@ func (a *App) logProbeDiagnostic(reason string, path proxyPathResult, counters t
 		return
 	}
 	a.healthMu.Lock()
-	if time.Since(a.lastProbeDiagnostic) < time.Minute {
+	last := &a.lastProbeDiagnostic
+	if path.err() == nil {
+		last = &a.lastProbeFallback
+	}
+	if time.Since(*last) < time.Minute {
 		a.healthMu.Unlock()
 		return
 	}
-	a.lastProbeDiagnostic = time.Now()
+	*last = time.Now()
 	a.healthMu.Unlock()
 	mixed := "通过"
-	if path.mixed != nil {
-		mixed = "未通过"
-	} else if path.mixedRetried {
-		mixed = "首站失败，备用站通过"
+	if path.mixedFirstErr != nil {
+		mixed = fmt.Sprintf("首站失败（%v），备用站", path.mixedFirstErr)
+		if path.mixed == nil {
+			mixed += "通过"
+		} else {
+			mixed += "失败：" + path.mixed.Error()
+		}
+	} else if path.mixed != nil {
+		mixed = "未通过：" + path.mixed.Error()
 	}
 	selector := fmt.Sprintf("%dms", path.delayMS)
 	if path.selector != nil {
-		selector = "未通过"
+		selector = "未通过：" + path.selector.Error()
 	}
 	dns := ""
 	if path.tunDNS != nil {

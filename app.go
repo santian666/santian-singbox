@@ -66,6 +66,7 @@ type App struct {
 	tunFault                    tunFaultState
 	lastTunConnectivityCheck        time.Time
 	lastProbeDiagnostic             time.Time
+	lastProbeFallback               time.Time
 	proxyOutageStreak               int
 	tunConnectivityConsecutiveFails int
 	proxyProbeWindow                [proxyProbeWindowSize]bool
@@ -3139,6 +3140,7 @@ func (a *App) resetProxyProbeHealthLocked() {
 	a.tunConnectivityConsecutiveFails = 0
 	a.proxyOutageStreak = 0
 	a.lastProbeDiagnostic = time.Time{}
+	a.lastProbeFallback = time.Time{}
 	a.proxyProbeWindow = [proxyProbeWindowSize]bool{}
 	a.proxyProbeWindowLen = 0
 	a.proxyProbeWindowIndex = 0
@@ -4105,7 +4107,7 @@ func (a *App) ensureProxyHealth(reason string) {
 
 	path := a.manager.probeProxyPath(ctx, state.Settings, 5*time.Second)
 	probeErr := path.err()
-	if (probeErr != nil || path.mixedRetried) && a.probeCurrent(ctx, pid, state.SelectedID) {
+	if (probeErr != nil || path.mixedFirstErr != nil) && a.probeCurrent(ctx, pid, state.SelectedID) {
 		a.logProbeDiagnostic(reason, path, counters)
 	}
 	if !a.lockProbeResult(ctx, pid, state.SelectedID) {
@@ -4145,7 +4147,7 @@ func (a *App) ensureProxyHealth(reason string) {
 	severeFlapping := windowLen >= proxyProbeSevereMinSamples && windowFails >= proxyProbeSevereFailCount
 	if !a.recentOutage() || (fails < proxyHealthFailThreshold && !severeFlapping) {
 		if a.logger != nil {
-			a.logger.Info("%s：出网异常分值 %d/%d，近期失败 %d/%d：%v", reason, fails, proxyHealthFailThreshold, windowFails, windowLen, probeErr)
+			a.logger.Info("%s：出网异常分值 %d/%d，近期失败 %d/%d：%s", reason, fails, proxyHealthFailThreshold, windowFails, windowLen, strings.ReplaceAll(probeErr.Error(), "\n", "；"))
 		}
 		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
 			a.setNetworkHealth(
