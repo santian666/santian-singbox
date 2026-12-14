@@ -239,6 +239,7 @@ func (a *App) checkSelectedExit(state PersistState) {
 type proxyPathResult struct {
 	delayMS                         int
 	selector, mixed, tunDNS, system error
+	mixedRetried                    bool
 }
 
 func (r proxyPathResult) outboundFailed() bool {
@@ -249,6 +250,8 @@ func (r proxyPathResult) title() string {
 	switch {
 	case r.system != nil:
 		return "系统代理入口异常"
+	case r.outboundFailed() && r.tunDNS != nil:
+		return "代理出网和 TUN DNS 均异常"
 	case r.outboundFailed():
 		return "出网待复核"
 	case r.selector != nil:
@@ -266,11 +269,11 @@ func (r proxyPathResult) err() error {
 	case r.system != nil:
 		return fmt.Errorf("系统代理入口未确认：%w", r.system)
 	case r.outboundFailed():
-		return fmt.Errorf("节点出站与本地代理均未通过：%w", errors.Join(r.selector, r.mixed))
+		return fmt.Errorf("节点出站与本地代理均未通过：%w", errors.Join(r.selector, r.mixed, r.tunDNS))
 	case r.selector != nil:
-		return fmt.Errorf("本地代理可用，节点出站待复核：%w", r.selector)
+		return fmt.Errorf("本地代理可用，节点出站待复核：%w", errors.Join(r.selector, r.tunDNS))
 	case r.mixed != nil:
-		return fmt.Errorf("节点出站可用，本地代理入口异常：%w", r.mixed)
+		return fmt.Errorf("节点出站可用，本地代理入口异常：%w", errors.Join(r.mixed, r.tunDNS))
 	case r.tunDNS != nil:
 		return fmt.Errorf("代理出站可用，TUN DNS 异常：%w", r.tunDNS)
 	}
@@ -283,20 +286,21 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	var result proxyPathResult
 	mixed := make(chan error, 1)
 	go func() {
 		// 正常时只访问一个站点，失败后用剩余预算复核其他站点。
 		err := verifyProxyURLsContext(ctx, settings.MixedPort, timeout/2, tunConnectivityProbeURLs[2:])
 		if err != nil && ctx.Err() == nil {
+			result.mixedRetried = true
 			err = verifyProxyURLsContext(ctx, settings.MixedPort, timeout, tunConnectivityProbeURLs[:2])
 		}
 		mixed <- err
 	}()
-	var result proxyPathResult
 	var dns chan error
 	if settings.Tun {
 		dns = make(chan error, 1)
-		go func() { dns <- checkTunDNS(ctx) }()
+		go func() { dns <- checkTunDNS(ctx, settings.Mode == "rule") }()
 	}
 	result.delayMS, result.selector = m.testNodeDelayViaClashAPIContext(ctx, "proxy", "", timeout)
 	result.mixed = <-mixed
@@ -313,29 +317,77 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 	return result
 }
 
-// GUI 自身会被分流，显式绑定虚拟网卡查询；这里允许返回 FakeIP。
-func checkTunDNS(ctx context.Context) error {
+// GUI 自身会被分流，显式绑定虚拟网卡查询。
+func checkTunDNS(ctx context.Context, ruleMode bool) error {
 	dialer := net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP("172.19.0.1")}}
 	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "udp4", "172.19.0.2:53")
 	}}
-	var err error
-	for _, host := range []string{"cp.cloudflare.com.", "connectivitycheck.gstatic.com."} {
-		probe, cancel := context.WithTimeout(ctx, time.Second)
-		var ips []net.IP
-		ips, err = resolver.LookupIP(probe, "ip4", host)
+	if err := probeTunHosts(ctx, resolver.LookupIP, false, "cp.cloudflare.com.", "connectivitycheck.gstatic.com."); err != nil {
+		return fmt.Errorf("虚拟网卡 DNS 入口：%w", err)
+	}
+	// 全局模式允许 FakeIP；规则模式还要验证直连解析链路。
+	if ruleMode {
+		if err := probeTunHosts(ctx, resolver.LookupIP, true, "www.qq.com.", "www.jd.com."); err != nil {
+			return fmt.Errorf("直连域名解析：%w", err)
+		}
+	}
+	return nil
+}
+
+func probeTunHosts(ctx context.Context, lookup func(context.Context, string, string) ([]net.IP, error), realIP bool, hosts ...string) error {
+	timeout := time.Second
+	if realIP {
+		timeout = 3300 * time.Millisecond
+	}
+	lastErr := errors.New("虚拟网卡未返回有效地址")
+	for _, host := range hosts {
+		probe, cancel := context.WithTimeout(ctx, timeout)
+		ips, err := lookup(probe, "ip4", host)
 		cancel()
-		if err == nil && len(ips) > 0 {
-			return nil
+		if err != nil {
+			lastErr = err
+		} else {
+			for _, ip := range ips {
+				if ip.To4() != nil && ip.IsGlobalUnicast() && (!realIP || (!ip.IsPrivate() && !isTunSubnetIP(ip))) {
+					return nil
+				}
+			}
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
-	if err == nil {
-		err = errors.New("虚拟网卡未返回地址")
+	return lastErr
+}
+
+func (a *App) logProbeDiagnostic(reason string, path proxyPathResult, counters tunProbeCounters) {
+	if a.logger == nil {
+		return
 	}
-	return err
+	a.healthMu.Lock()
+	if time.Since(a.lastProbeDiagnostic) < time.Minute {
+		a.healthMu.Unlock()
+		return
+	}
+	a.lastProbeDiagnostic = time.Now()
+	a.healthMu.Unlock()
+	mixed := "通过"
+	if path.mixed != nil {
+		mixed = "未通过"
+	} else if path.mixedRetried {
+		mixed = "首站失败，备用站通过"
+	}
+	selector := fmt.Sprintf("%dms", path.delayMS)
+	if path.selector != nil {
+		selector = "未通过"
+	}
+	dns := ""
+	if path.tunDNS != nil {
+		dns = "，TUN DNS=" + path.tunDNS.Error()
+	}
+	a.logger.Info("%s：主动自检，节点出站=%s，本地入口=%s，结果=%s%s%s",
+		reason, selector, mixed, path.title(), dns, counters.delta())
 }
 
 func (a *App) scheduleDNSHealth() {

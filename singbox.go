@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -156,6 +157,7 @@ type autoDNSPlan struct {
 	Direct       dnsProbeCandidate
 	Remote       dnsProbeCandidate
 	DirectSource string
+	legacyDNS    bool
 }
 
 var rulePresetDefs = map[string][]ruleSetDef{
@@ -1535,7 +1537,25 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	}
 	configHash := m.computeConfigVerificationHash(data)
 	if configHash == "" || configHash != m.lastVerifiedConfigHash {
-		if err := m.checkConfig(); err != nil {
+		checkErr := m.checkConfig()
+		if checkErr != nil && state.Settings.Tun && unsupportedDNSFallback(checkErr) {
+			// 旧内核不识别 evaluate 时只退回原 DNS 配置，仍须重新校验。
+			dnsPlan.legacyDNS = true
+			config["dns"] = buildDNSConfigForSelected(state.Settings, "proxy", dnsPlan, true, state.Nodes, node)
+			data, err = json.MarshalIndent(config, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(m.config, data, 0600); err != nil {
+				return err
+			}
+			configHash = m.computeConfigVerificationHash(data)
+			checkErr = m.checkConfig()
+			if m.logger != nil {
+				m.logger.Info("当前内核不支持直连 DNS 超时回退，使用兼容配置")
+			}
+		}
+		if err := checkErr; err != nil {
 			if repaired, repairErr := m.tryAutoRepairOutboundConfig(err, node); repairErr == nil && repaired {
 				if m.logger != nil {
 					m.logger.Info("内核配置包含异常节点，已自动隔离修复并成功通过校验")
@@ -4402,6 +4422,12 @@ func buildDNSConfig(settings Settings, final string, dnsPlan autoDNSPlan, includ
 	return buildDNSConfigForSelected(settings, final, dnsPlan, includeRemoteRuleSets, nodes, Node{})
 }
 
+func unsupportedDNSFallback(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "dns.rules[") && (strings.Contains(msg, "evaluate") ||
+		strings.Contains(msg, "match_response") || strings.Contains(msg, `unknown field "timeout"`))
+}
+
 func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSPlan, includeRemoteRuleSets bool, nodes []Node, selected Node) map[string]interface{} {
 	dnsPlan = normalizeAutoDNSPlan(dnsPlan)
 	dnsFinal := "remote"
@@ -4550,6 +4576,27 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
+	// 只给明确命中国内公网规则的 TUN A 查询增加备用解析。主站有响应（含 NXDOMAIN）即结束。
+	fallback := settings.Tun && !dnsPlan.legacyDNS && dnsPlan.Direct.Type == "udp"
+	if fallback {
+		backup := directDNSFallbackCandidates[0]
+		if backup == dnsPlan.Direct.Server {
+			backup = directDNSFallbackCandidates[1]
+		}
+		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": "udp", "server": backup})
+	}
+	addDomesticDNS := func(key string, value interface{}) {
+		rule := map[string]interface{}{key: value, "clash_mode": "rule", "action": "route", "server": "direct-dns"}
+		if fallback {
+			primary := maps.Clone(rule)
+			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A"}
+			primary["action"], primary["timeout"] = "evaluate", "1200ms"
+			backup := maps.Clone(primary)
+			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "2s"
+			dnsRules = append(dnsRules, primary, map[string]interface{}{"match_response": true, "action": "respond"}, backup)
+		}
+		dnsRules = append(dnsRules, rule)
+	}
 	if includeRemoteRuleSets {
 		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
 			if settings.FakeDNS {
@@ -4574,17 +4621,13 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			} else {
 				dnsRules = append(dnsRules, map[string]interface{}{"rule_set": "loyalsoldier-proxy", "clash_mode": "rule", "action": "route", "server": "remote"})
 			}
-			dnsRules = append(dnsRules,
-				map[string]interface{}{"rule_set": "loyalsoldier-direct", "clash_mode": "rule", "action": "route", "server": "direct-dns"},
-				map[string]interface{}{"rule_set": "loyalsoldier-china", "clash_mode": "rule", "action": "route", "server": "direct-dns"},
-			)
+			addDomesticDNS("rule_set", "loyalsoldier-direct")
+			addDomesticDNS("rule_set", "loyalsoldier-china")
 		}
 	}
 
+	addDomesticDNS("domain_suffix", []string{"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com"})
 	dnsRules = append(dnsRules,
-		map[string]interface{}{"domain_suffix": []string{
-			"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com",
-		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
 		map[string]interface{}{"domain_keyword": []string{
 			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
 			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",

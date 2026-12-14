@@ -65,8 +65,8 @@ type App struct {
 	lastHealthRestart           time.Time
 	tunFault                    tunFaultState
 	lastTunConnectivityCheck        time.Time
-	lastTunConnectivityFailure      time.Time
-	lastTunConnectivityError        string
+	lastProbeDiagnostic             time.Time
+	proxyOutageStreak               int
 	tunConnectivityConsecutiveFails int
 	proxyProbeWindow                [proxyProbeWindowSize]bool
 	proxyProbeWindowLen             int
@@ -3100,8 +3100,6 @@ func (a *App) recordTunStartFailureNoFallback(settings Settings, startErr error)
 	}
 	a.healthMu.Lock()
 	a.lastTunConnectivityCheck = time.Time{}
-	a.lastTunConnectivityFailure = time.Time{}
-	a.lastTunConnectivityError = ""
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
 	if a.logger != nil {
@@ -3139,6 +3137,8 @@ func (a *App) circuitBreakerReason() string {
 
 func (a *App) resetProxyProbeHealthLocked() {
 	a.tunConnectivityConsecutiveFails = 0
+	a.proxyOutageStreak = 0
+	a.lastProbeDiagnostic = time.Time{}
 	a.proxyProbeWindow = [proxyProbeWindowSize]bool{}
 	a.proxyProbeWindowLen = 0
 	a.proxyProbeWindowIndex = 0
@@ -3148,9 +3148,15 @@ func (a *App) resetProxyProbeHealthLocked() {
 func (a *App) recentOutage() bool {
 	a.healthMu.Lock()
 	defer a.healthMu.Unlock()
-	i := a.proxyProbeWindowIndex + proxyProbeWindowSize
-	return a.proxyProbeWindowLen >= 2 && !a.proxyProbeWindow[(i-1)%proxyProbeWindowSize] &&
-		!a.proxyProbeWindow[(i-2)%proxyProbeWindowSize]
+	return a.proxyOutageStreak >= 2
+}
+
+// 单侧异常不算成功或双路失败，也不能让两次不相邻的失败触发恢复。
+func (a *App) recordPartialProbe(path proxyPathResult) {
+	a.healthMu.Lock()
+	a.proxyOutageStreak = 0
+	a.healthMu.Unlock()
+	a.setNetworkHealth("degraded", path.title(), path.err().Error(), false)
 }
 
 func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFails int, windowFails int, windowLen int) {
@@ -3169,14 +3175,14 @@ func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFai
 		} else {
 			a.lastTunConnectivityCheck = time.Time{}
 		}
-		a.lastTunConnectivityFailure = time.Time{}
-		a.lastTunConnectivityError = ""
+		a.proxyOutageStreak = 0
 		if a.tunConnectivityConsecutiveFails > 2 {
 			a.tunConnectivityConsecutiveFails -= 2
 		} else {
 			a.tunConnectivityConsecutiveFails = 0
 		}
 	} else {
+		a.proxyOutageStreak++
 		a.tunConnectivityConsecutiveFails++
 	}
 
@@ -3195,8 +3201,6 @@ func (a *App) markTunConnectivityHealthy(settings Settings) {
 	} else {
 		a.lastTunConnectivityCheck = time.Time{}
 	}
-	a.lastTunConnectivityFailure = time.Time{}
-	a.lastTunConnectivityError = ""
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
 	a.setCircuitBreakerActive(false, "")
@@ -4015,11 +4019,12 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
+	var counters tunProbeCounters
 	if runtime.GOOS == "windows" && effectiveTun(state.Settings) {
 		var lastCode string
 		tunOK := false
 		for attempt := 0; attempt < 3; attempt++ {
-			if code, ok := tunReadyState(); ok {
+			if code, ok := tunReadyStateWithCounters(&counters); ok {
 				tunOK = true
 				break
 			} else {
@@ -4100,13 +4105,15 @@ func (a *App) ensureProxyHealth(reason string) {
 
 	path := a.manager.probeProxyPath(ctx, state.Settings, 5*time.Second)
 	probeErr := path.err()
+	if (probeErr != nil || path.mixedRetried) && a.probeCurrent(ctx, pid, state.SelectedID) {
+		a.logProbeDiagnostic(reason, path, counters)
+	}
 	if !a.lockProbeResult(ctx, pid, state.SelectedID) {
 		return
 	}
 	if probeErr != nil && !path.outboundFailed() {
 		defer a.proxyOpMu.Unlock()
-		a.recordProxyProbeResult(state.Settings, true)
-		a.setNetworkHealth("degraded", path.title(), probeErr.Error(), false)
+		a.recordPartialProbe(path)
 		return
 	}
 	if probeErr == nil {
@@ -4183,6 +4190,14 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
+	if path.tunDNS != nil {
+		if a.lockProbeResult(ctx, pid, state.SelectedID) {
+			a.setNetworkHealth("degraded", "代理出网和 TUN DNS 均异常", "已保留节点，等待直连 DNS 独立复核", false)
+			a.proxyOpMu.Unlock()
+			a.scheduleDNSHealth()
+		}
+		return
+	}
 	if state.Settings.AutoFailover {
 		if !a.recoveryInProgress.CompareAndSwap(false, true) {
 			return
@@ -4515,9 +4530,17 @@ func (a *App) autoFailoverWithPreempt(ctx context.Context, state PersistState, t
 	})
 
 	// 备选测速期间原节点可能已恢复，切换前再确认一次。
-	if path := a.manager.probeProxyPath(ctx, state.Settings, 3*time.Second); !path.outboundFailed() {
+	if path := a.manager.probeProxyPath(ctx, state.Settings, 3*time.Second); !path.outboundFailed() || path.tunDNS != nil {
 		if a.lockProbeResult(ctx, pid, state.SelectedID) {
 			defer a.proxyOpMu.Unlock()
+			if path.outboundFailed() {
+				a.setNetworkHealth("degraded", path.title(), "已保留节点，等待直连 DNS 独立复核", false)
+				return "", nil
+			}
+			if path.err() != nil {
+				a.recordPartialProbe(path)
+				return "", nil
+			}
 			a.recordProxyProbeResult(state.Settings, true)
 			a.setNetworkHealth("degraded", "原节点复核有响应", "已保留原节点，等待稳定性复核", false)
 		}

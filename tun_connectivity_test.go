@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -81,6 +83,194 @@ func TestProxyPathRecheck(t *testing.T) {
 	r.system = errors.New("系统入口未生效")
 	if r.outboundFailed() || r.err() == nil {
 		t.Fatal("系统入口异常不应触发换节点")
+	}
+}
+
+func TestPartialProbeBreaksOutageWithoutRecordingSuccess(t *testing.T) {
+	app := &App{}
+	settings := Settings{Tun: true}
+	failure := errors.New("超时")
+	for _, path := range []proxyPathResult{{tunDNS: failure}, {selector: failure}, {mixed: failure}, {system: failure}} {
+		app.recordProxyProbeResult(settings, false)
+		app.recordProxyProbeResult(settings, false)
+		count, score := app.proxyProbeWindowLen, app.tunConnectivityConsecutiveFails
+		if !app.recentOutage() {
+			t.Fatal("连续两次失败应允许复核")
+		}
+		app.recordPartialProbe(path)
+		if app.recentOutage() || app.proxyProbeWindowLen != count || app.tunConnectivityConsecutiveFails != score || !app.lastTunConnectivityCheck.IsZero() {
+			t.Fatalf("单侧失败被算作成功或连续断流：%s", path.title())
+		}
+		app.recordProxyProbeResult(settings, false)
+		if app.recentOutage() {
+			t.Fatal("单侧异常前后的两次失败不能合并")
+		}
+	}
+}
+
+func TestTunProbeRequiresRealDirectAnswer(t *testing.T) {
+	lookup := func(_ context.Context, _, host string) ([]net.IP, error) {
+		if host == "正常" {
+			return []net.IP{net.ParseIP("203.0.113.1")}, nil
+		}
+		return []net.IP{net.ParseIP("198.18.0.10")}, nil
+	}
+	ctx := context.Background()
+	if probeTunHosts(ctx, lookup, false, "代理") != nil || probeTunHosts(ctx, lookup, true, "代理") == nil ||
+		probeTunHosts(ctx, lookup, true, "代理", "正常") != nil {
+		t.Fatal("FakeIP 仅能证明虚拟 DNS 入口有响应，直连需要真实地址")
+	}
+}
+
+func TestTunFallbackScope(t *testing.T) {
+	for _, tc := range []struct{ tun, legacy bool }{{true, false}, {true, true}, {false, false}} {
+		plan := defaultAutoDNSPlan()
+		plan.legacyDNS = tc.legacy
+		dns := buildDNSConfig(Settings{Tun: tc.tun, Mode: "global"}, "proxy", plan, true, nil)
+		enabled := tc.tun && !tc.legacy
+		servers := dns["servers"].([]map[string]interface{})
+		if hasConfigItem(servers, "tag", "direct-backup") != enabled {
+			t.Fatalf("备用 DNS 启用范围错误：%+v", tc)
+		}
+		for _, rule := range dns["rules"].([]map[string]interface{}) {
+			if rule["server"] == "direct-backup" || rule["action"] == "evaluate" {
+				if !enabled || rule["clash_mode"] != "rule" || !stringSliceContains(configStringValues(rule["inbound"]), "tun-in") {
+					t.Fatalf("全局模式或非 TUN 请求不应走备用 DNS：%v", rule)
+				}
+			}
+		}
+	}
+}
+
+// 用本地 UDP 模拟主备 DNS，隔离内核不创建虚拟网卡、不设置系统代理。
+func TestTunDNSFallbackLocalCore(t *testing.T) {
+	const core = "./bin/sing-box.exe"
+	if _, err := os.Stat(core); err != nil {
+		t.Skip("未安装内置内核")
+	}
+	listen := func() *net.UDPConn {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	var backups atomic.Int32
+	serve := func(backup bool) int {
+		conn := listen()
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, addr, err := conn.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				if n < 18 || int(buf[12]) > n-13 {
+					continue
+				}
+				name := string(buf[13 : 13+int(buf[12])])
+				if backup {
+					backups.Add(1)
+				} else if name == "timeout" || name == "api" || name == "api100-eeft-gateway-quic-v6-lf" {
+					continue
+				}
+				end := bytes.IndexByte(buf[12:n], 0) + 17
+				if end < 17 || end > n {
+					continue
+				}
+				buf[2], buf[3] = 0x81, 0x80
+				clear(buf[6:12])
+				reply := buf[:end]
+				if name == "missing" && !backup {
+					reply[3] = 0x83
+				} else {
+					reply[7] = 1
+					reply = append(reply, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1)
+				}
+				conn.WriteToUDP(reply, addr)
+			}
+		}()
+		return conn.LocalAddr().(*net.UDPAddr).Port
+	}
+	settings := Settings{Tun: true, Mode: "rule", RuleSource: ruleSourceLoyalsoldier, DirectDomains: "private.cn"}
+	dns := buildDNSConfig(settings, "proxy", defaultAutoDNSPlan(), true, nil)
+	for _, server := range dns["servers"].([]map[string]interface{}) {
+		if tag := server["tag"]; tag == "direct-dns" || tag == "direct-backup" || tag == "remote" {
+			delete(server, "detour")
+			server["type"] = "udp"
+			server["server"], server["server_port"] = "127.0.0.1", serve(tag == "direct-backup")
+		}
+	}
+	var sets []any
+	for tag, suffix := range map[string]string{"loyalsoldier-proxy": "proxy.cn", "loyalsoldier-direct": "feishu.cn", "loyalsoldier-china": "163.com"} {
+		sets = append(sets, map[string]any{"type": "inline", "tag": tag, "rules": []any{map[string]any{"domain_suffix": suffix}}})
+	}
+	in := listen()
+	address := in.LocalAddr().String()
+	config := map[string]any{
+		"dns": dns, "experimental": map[string]any{"clash_api": map[string]any{"default_mode": "rule"}},
+		"inbounds": []any{map[string]any{"type": "direct", "tag": "tun-in", "network": "udp", "listen": "127.0.0.1", "listen_port": in.LocalAddr().(*net.UDPAddr).Port}},
+		"route":    map[string]any{"default_domain_resolver": "direct-dns", "rule_set": sets, "rules": []any{map[string]any{"action": "hijack-dns"}}},
+	}
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 13*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, core, "run", "-c", "stdin")
+	hideCommandWindow(cmd)
+	var output bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		cmd.Wait()
+		if t.Failed() {
+			t.Log(output.String())
+		}
+	}()
+	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp4", address)
+	}}
+	for i := 0; i < 30; i++ {
+		probe, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		ips, err := resolver.LookupIP(probe, "ip4", "normal.cn.")
+		stop()
+		if err == nil && len(ips) == 1 && ips[0].String() == "192.0.2.1" {
+			break
+		}
+		if i == 29 {
+			t.Fatalf("隔离内核主 DNS 未就绪：%v %v", ips, err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	var dnsErr *net.DNSError
+	if _, err := resolver.LookupIP(ctx, "ip4", "missing.cn."); !errors.As(err, &dnsErr) || !dnsErr.IsNotFound || backups.Load() != 0 {
+		t.Fatalf("正常响应和 NXDOMAIN 不应查询备用 DNS：%v，备用次数 %d", err, backups.Load())
+	}
+	if ips, err := resolver.LookupIP(ctx, "ip4", "timeout.proxy.cn."); err != nil || len(ips) != 1 || !isFakeIPv4(ips[0]) {
+		t.Fatalf("代理域名不应回退到直连 DNS：%v %v", ips, err)
+	}
+	for _, host := range []string{"timeout.private.cn.", "timeout.lan."} {
+		probe, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, err := resolver.LookupIP(probe, "ip4", host)
+		stop()
+		if err == nil || backups.Load() != 0 {
+			t.Fatalf("自定义直连和局域网不应发送到备用 DNS：%s", host)
+		}
+	}
+	for i, host := range []string{"timeout.cn.", "api100-eeft-gateway-quic-v6-lf.feishu.cn.", "api.nrd.nie.163.com."} {
+		start := time.Now()
+		ips, err := resolver.LookupIP(ctx, "ip4", host)
+		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != int32(i+1) || time.Since(start) > 3*time.Second {
+			t.Fatalf("%s 主 DNS 超时后未按时回退：%v %v，备用次数 %d", host, ips, err, backups.Load())
+		}
+		t.Logf("%s 主 DNS 无响应，备用解析耗时 %s", host, time.Since(start))
 	}
 }
 

@@ -317,6 +317,42 @@ func tunReadyPollInterval(remaining time.Duration) time.Duration {
 }
 
 func tunReadyState() (string, bool) {
+	return tunReadyStateWithCounters(nil)
+}
+
+type tunProbeCounters struct {
+	tun, uplink interfaceRX
+}
+
+type interfaceRX struct {
+	index                  uint32
+	luid, errors, discards uint64
+}
+
+func readInterfaceRX(index uint32) interfaceRX {
+	row := windows.MibIfRow2{InterfaceIndex: index}
+	if index == 0 || windows.GetIfEntry2Ex(0, &row) != nil {
+		return interfaceRX{}
+	}
+	return interfaceRX{index, row.InterfaceLuid, row.InErrors, row.InDiscards}
+}
+
+func (before interfaceRX) delta(name string) string {
+	if before.index == 0 {
+		return ""
+	}
+	after := readInterfaceRX(before.index)
+	if before.luid != after.luid || after.index == 0 || after.errors < before.errors || after.discards < before.discards {
+		return ""
+	}
+	return fmt.Sprintf("，%s[%d]探测期间接收错误+%d、丢弃+%d", name, before.index, after.errors-before.errors, after.discards-before.discards)
+}
+
+func (c tunProbeCounters) delta() string {
+	return c.tun.delta("TUN") + c.uplink.delta("默认出口")
+}
+
+func tunReadyStateWithCounters(counters *tunProbeCounters) (string, bool) {
 	adapter, err := findWindowsAdapter(tunInterfaceName)
 	if err != nil {
 		return err.Error(), false
@@ -337,6 +373,18 @@ func tunReadyState() (string, bool) {
 	}
 	if !adapter.hasDNS {
 		return "MISSING_DNS", false
+	}
+	// 复用本轮网卡和路由快照。计数仅作诊断，不作为重启或切换节点的依据。
+	if counters != nil {
+		var index uint32
+		best := ^uint32(0)
+		for _, route := range routes {
+			if route.prefixLength == 0 && route.interfaceIndex != adapter.interfaceIndex && route.metric < best {
+				index, best = route.interfaceIndex, route.metric
+			}
+		}
+		counters.tun = readInterfaceRX(adapter.interfaceIndex)
+		counters.uplink = readInterfaceRX(index)
 	}
 	return "OK", true
 }
