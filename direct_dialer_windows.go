@@ -371,6 +371,22 @@ func resolveDirectPhysicalIP(ctx context.Context, host string) (string, error) {
 		return ip.String(), nil
 	}
 
+	// 内网节点只查询物理内网 DNS，不走公共 DoH 或 UDP 兜底。
+	if isIntranetOnlyDomain(host) {
+		if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+			return "127.0.0.1", nil
+		}
+		server := net.ParseIP(detectPrivateIntranetDNS())
+		if server == nil {
+			return "", errors.New("未找到可用于解析内网节点的私网 DNS")
+		}
+		addresses, err := physicalDNSResolver(server).LookupIPAddr(ctx, strings.TrimSuffix(host, ".")+".")
+		if err != nil {
+			return "", err
+		}
+		return preferredTCPPingIP(addresses)
+	}
+
 	// 1. 先尝试通过常规解析器解析（单飞去重）
 	addresses, err := lookupTCPPingIP(ctx, host)
 	if err == nil {

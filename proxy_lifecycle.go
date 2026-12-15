@@ -10,10 +10,53 @@ import (
 	"time"
 )
 
-// 只处理切换前已存在、可能改变路由的连接，映射和无法辨识的连接保持不变。
+// 只处理切换前已存在、可能改变路由的连接，映射、显式放行的外部代理入口直连、自身绕行进程及无法辨识的连接保持不变。
 func modeConnectionIDs(snapshot ConnectionsSnapshot, nextMode, selected string) []string {
+	return modeConnectionIDsWithSettings(snapshot, nextMode, selected, Settings{})
+}
+
+func isExplicitlyAllowedGlobalDirectConn(conn ConnectionItem, endpoints []ExternalProxyEndpoint) bool {
+	if proc := strings.TrimSpace(conn.Process); proc != "" {
+		for _, bypassName := range tunBypassProcessNames() {
+			if strings.EqualFold(proc, bypassName) {
+				return true
+			}
+		}
+	}
+	if len(endpoints) == 0 {
+		return false
+	}
+	connHost := strings.ToLower(strings.Trim(strings.TrimSpace(conn.Host), "[]"))
+	connIP := strings.Trim(strings.TrimSpace(conn.DestinationIP), "[]")
+	connPort := strings.TrimSpace(conn.Port)
+	for _, ep := range endpoints {
+		if !ep.Enabled {
+			continue
+		}
+		if ep.Port > 0 && connPort != "" && connPort != fmt.Sprintf("%d", ep.Port) {
+			continue
+		}
+		epHost := strings.ToLower(strings.Trim(strings.TrimSpace(ep.Host), "[]"))
+		if epHost != "" && (connHost == epHost || strings.EqualFold(connIP, epHost)) {
+			return true
+		}
+		for _, ipStr := range ep.ResolvedIPs {
+			ipStr = strings.Trim(strings.TrimSpace(ipStr), "[]")
+			if ipStr != "" && (strings.EqualFold(connIP, ipStr) || strings.EqualFold(connHost, ipStr)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func modeConnectionIDsWithSettings(snapshot ConnectionsSnapshot, nextMode, selected string, settings Settings) []string {
+	endpoints := normalizeExternalProxyEndpoints(settings.ExternalProxyEndpoints)
 	var ids []string
 	for _, conn := range snapshot.Connections {
+		if nextMode == "global" && isExplicitlyAllowedGlobalDirectConn(conn, endpoints) {
+			continue
+		}
 		affected := false
 		for _, tag := range conn.Chains {
 			if strings.HasPrefix(tag, "proxy-map-") {
@@ -32,27 +75,76 @@ func modeConnectionIDs(snapshot ConnectionsSnapshot, nextMode, selected string) 
 	return ids
 }
 
+func isClashConnectionNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "404") || strings.Contains(msg, "not found")
+}
+
 func (a *App) switchRunningMode(mode, selected string) error {
+	var currentSettings Settings
+	if a.store != nil {
+		currentSettings = a.store.healthSnapshot().Settings
+	}
 	old, readErr := a.manager.FetchConnections()
 	if err := a.manager.SetMode(mode); err != nil {
 		return err
 	}
+	idSeen := make(map[string]struct{})
+	ids := make([]string, 0)
+	addIDs := func(list []string) {
+		for _, id := range list {
+			if id == "" {
+				continue
+			}
+			if _, ok := idSeen[id]; !ok {
+				idSeen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	if readErr == nil {
+		addIDs(modeConnectionIDsWithSettings(old, mode, selected, currentSettings))
+	}
+	// 切换到全局模式（或切换前读取失败）时在模式生效后再补读一次，消除切换时间窗内新建直连连接遗漏。
+	if mode == "global" || readErr != nil {
+		if post, postErr := a.manager.FetchConnections(); postErr == nil {
+			addIDs(modeConnectionIDsWithSettings(post, mode, selected, currentSettings))
+			readErr = nil
+		} else if readErr != nil {
+			readErr = postErr
+		}
+	}
 	if readErr != nil {
-		a.logger.Error("模式已切换，读取旧连接失败，仅新连接保证按新模式处理：%v", readErr)
+		if a.logger != nil {
+			a.logger.Error("模式已切换，读取旧连接失败，仅新连接保证按新模式处理：%v", readErr)
+		}
 		return nil
 	}
-	ids := modeConnectionIDs(old, mode, selected)
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	closeFailures := 0
+	var lastCloseErr error
 	for i, id := range ids {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			a.logger.Error("模式已切换，清理旧连接超时，剩余 %d 条", len(ids)-i)
+			if a.logger != nil {
+				a.logger.Error("模式已切换，清理旧连接超时，剩余 %d 条", len(ids)-i)
+			}
 			break
 		}
 		if err := a.manager.closeConnectionOnce(id, min(remaining, 500*time.Millisecond)); err != nil {
-			a.logger.Error("模式已切换，旧连接清理未完成：%v", err)
-			break
+			if isClashConnectionNotFoundError(err) {
+				continue
+			}
+			closeFailures++
+			lastCloseErr = err
+			continue
 		}
+	}
+	if closeFailures > 0 && a.logger != nil {
+		a.logger.Error("模式已切换，部分旧连接（%d 条）未能关闭：%v", closeFailures, lastCloseErr)
 	}
 	return nil
 }
@@ -246,6 +338,12 @@ func (r proxyPathResult) outboundFailed() bool {
 	return r.system == nil && r.selector != nil && r.mixed != nil
 }
 
+// 共享的 TUN DNS 故障不能否决已通过选择器和本地入口验证的候选节点。
+func (r proxyPathResult) candidateError() error {
+	r.tunDNS = nil
+	return r.err()
+}
+
 func (r proxyPathResult) title() string {
 	switch {
 	case r.system != nil:
@@ -280,29 +378,69 @@ func (r proxyPathResult) err() error {
 	return nil
 }
 
+func probeProxyPathOuterTimeout(stageTimeout time.Duration) time.Duration {
+	if stageTimeout <= 0 {
+		stageTimeout = 4 * time.Second
+	}
+	return stageTimeout + stageTimeout*3/5 + 300*time.Millisecond
+}
+
 func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Settings, timeout time.Duration) proxyPathResult {
 	if parent == nil {
 		parent = context.Background()
 	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	var result proxyPathResult
+	selectorDone := make(chan struct{})
 	mixed := make(chan error, 1)
 	go func() {
-		// 正常时只访问一个站点，失败后用剩余预算复核其他站点。
-		err := verifyProxyURLsContext(ctx, settings.MixedPort, timeout/2, tunConnectivityProbeURLs[2:])
-		if err != nil && ctx.Err() == nil {
+		// 稍微错峰等待 selector 预热复用会话（最长 180ms），避免冷连接池下同时发起两条上游 TLS 握手触发中转并发丢包。
+		stagger := min(180*time.Millisecond, timeout/6)
+		if stagger > 0 {
+			timer := time.NewTimer(stagger)
+			select {
+			case <-selectorDone:
+			case <-timer.C:
+			case <-parent.Done():
+			}
+			timer.Stop()
+		}
+		firstBudget := timeout / 2
+		if timeout >= 4*time.Second {
+			firstBudget = timeout * 3 / 5
+		}
+		// 若外层调用方在 parent 上设置了总截止时间，首站最多占用剩余总预算的 45%，确保备用站始终留有至少 55% 的完整复核窗口。
+		if deadline, ok := parent.Deadline(); ok {
+			if rem := time.Until(deadline); rem > 0 {
+				firstBudget = min(firstBudget, rem*9/20)
+			}
+		}
+		err := verifyProxyURLsContext(parent, settings.MixedPort, firstBudget, tunConnectivityProbeURLs[2:])
+		if err != nil && parent.Err() == nil {
 			result.mixedFirstErr = err
-			err = verifyProxyURLsContext(ctx, settings.MixedPort, timeout, tunConnectivityProbeURLs[:2])
+			fallbackBudget := timeout
+			if deadline, ok := parent.Deadline(); ok {
+				if rem := time.Until(deadline); rem > 0 && rem < fallbackBudget {
+					fallbackBudget = rem
+				}
+			}
+			fallbackCtx, fallbackCancel := context.WithTimeout(parent, fallbackBudget)
+			err = verifyProxyURLsContext(fallbackCtx, settings.MixedPort, fallbackBudget, tunConnectivityProbeURLs[:2])
+			fallbackCancel()
 		}
 		mixed <- err
 	}()
 	var dns chan error
 	if settings.Tun {
 		dns = make(chan error, 1)
-		go func() { dns <- checkTunDNS(ctx, settings.Mode == "rule") }()
+		go func() { dns <- checkTunDNSFunc(ctx, settings.Mode == "rule") }()
 	}
 	result.delayMS, result.selector = m.testNodeDelayViaClashAPIContext(ctx, "proxy", "", timeout)
+	close(selectorDone)
 	result.mixed = <-mixed
 	if dns != nil {
 		result.tunDNS = <-dns
@@ -316,6 +454,8 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 	}
 	return result
 }
+
+var checkTunDNSFunc = checkTunDNS
 
 // GUI 自身会被分流，显式绑定虚拟网卡查询。
 func checkTunDNS(ctx context.Context, ruleMode bool) error {
@@ -345,10 +485,15 @@ func probeTunHosts(ctx context.Context, lookup func(context.Context, string, str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 短时复核也要给备用域名留出查询时间。
+		// 短时复核也要给备用域名留出查询时间，同时确保首个直连域名足以完成内核 1200ms 备用 DNS 回退。
 		budget := timeout
 		if deadline, ok := ctx.Deadline(); ok && i+1 < len(hosts) {
-			budget = min(budget, time.Until(deadline)/time.Duration(len(hosts)-i))
+			remaining := time.Until(deadline)
+			evenShare := remaining / time.Duration(len(hosts)-i)
+			if realIP && remaining > 1800*time.Millisecond {
+				evenShare = max(evenShare, min(remaining-500*time.Millisecond, 1900*time.Millisecond))
+			}
+			budget = min(budget, evenShare)
 		}
 		probe, cancel := context.WithTimeout(ctx, budget)
 		ips, err := lookup(probe, "ip4", host)
@@ -375,10 +520,12 @@ func (a *App) logProbeDiagnostic(reason string, path proxyPathResult, counters t
 	}
 	a.healthMu.Lock()
 	last := &a.lastProbeDiagnostic
+	throttle := time.Minute
 	if path.err() == nil {
 		last = &a.lastProbeFallback
+		throttle = 15 * time.Minute
 	}
-	if time.Since(*last) < time.Minute {
+	if time.Since(*last) < throttle {
 		a.healthMu.Unlock()
 		return
 	}

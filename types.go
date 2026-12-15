@@ -41,6 +41,8 @@ type Settings struct {
 	ProxyMapGroupID        string                  `json:"proxyMapGroupId"`
 	ProxyMapGroupIDs       []string                `json:"proxyMapGroupIds"`
 	ProxyMapDetour         bool                    `json:"proxyMapDetour"`
+	// 只用于本次生成内核配置，保留其他映射的原始序号，不写入用户设置。
+	disabledMapPorts       map[int]bool
 	ExternalProxyEndpoints []ExternalProxyEndpoint `json:"externalProxyEndpoints"`
 	AppProxy               bool                    `json:"appProxy"`
 	AppProxyTargets        []AppProxyTarget        `json:"appProxyTargets"`
@@ -127,9 +129,10 @@ type RuntimeState struct {
 	NetworkHealthTitle   string       `json:"networkHealthTitle,omitempty"`
 	NetworkHealthMessage string       `json:"networkHealthMessage,omitempty"`
 	NetworkFaultSeq      int64        `json:"networkFaultSeq,omitempty"`
-	ExitIP               string       `json:"exitIp,omitempty"`
-	ExitCountry          string       `json:"exitCountry,omitempty"`
-	ExitMismatch         string       `json:"exitMismatch,omitempty"`
+	ExitIP                string       `json:"exitIp,omitempty"`
+	ExitCountry           string       `json:"exitCountry,omitempty"`
+	ExitMismatch          string       `json:"exitMismatch,omitempty"`
+	DisabledProxyMapPorts []int        `json:"disabledProxyMapPorts,omitempty"`
 }
 
 type RulePreset struct {

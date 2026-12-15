@@ -1,0 +1,288 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
+	t.Run("按实际启用的备用解析区分兼容内核", func(t *testing.T) {
+		state := benchmarkState(1)
+		state.Settings = Settings{Mode: "rule", Tun: true}
+		state.Nodes[0].Outbound = map[string]any{"server": "192.0.2.1"}
+		for _, legacy := range []bool{false, true} {
+			plan := defaultAutoDNSPlan()
+			plan.legacyDNS = legacy
+			manager := &SingBoxManager{
+				cmd:                &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}},
+				runningDirectDNS:   "192.168.1.1",
+				runningDNSFallback: plan.requestFallback(state.Settings),
+			}
+			checker := newDirectDNSHealthChecker(&App{store: &Store{state: state}, manager: manager})
+			checker.getFingerprint = nil
+			checker.invalidateCache = nil
+			checker.checkCycleInterval = 1
+			checker.probeDNS = func(server string) (time.Duration, bool) { return time.Millisecond, server == "223.5.5.5" }
+			checker.resolvePlan = func() (string, string) { return "223.5.5.5", "fallback" }
+			var restarts int
+			checker.restart = func(string) error { restarts++; return nil }
+			for i := 0; i < directDNSFailThreshold; i++ {
+				checker.CheckHealth()
+			}
+			if (legacy && restarts != 1) || (!legacy && restarts != 0) {
+				t.Fatalf("兼容模式=%v，错误的重启次数：%d", legacy, restarts)
+			}
+		}
+	})
+	t.Run("IPNodeRecoversAfterSustainedDNSOutage", func(t *testing.T) {
+		state := benchmarkState(1)
+		state.Nodes[0].Address = "14.23.28.124"
+		state.Nodes[0].Outbound = map[string]any{"type": "anytls", "server": "14.23.28.124", "server_port": 443}
+		state.Settings.SystemProxy = true
+		state.Settings.Tun = false
+
+		manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: "192.168.1.1"}
+		app := &App{store: &Store{state: state}, manager: manager}
+
+		var restarts atomic.Int32
+		var switchedTo string
+		checker := newDirectDNSHealthChecker(app)
+		checker.checkCycleInterval = 1
+		checker.getFingerprint = func() networkFingerprint {
+			return networkFingerprint{IfIndex: 3, LocalIP: "192.168.0.5", DNS: "192.168.1.1"}
+		}
+		checker.invalidateCache = nil
+		checker.probeDNS = func(server string) (time.Duration, bool) {
+			if server == "192.168.1.1" {
+				return 0, false
+			}
+			return 12 * time.Millisecond, server == "223.5.5.5"
+		}
+		checker.resolvePlan = func() (string, string) {
+			return "223.5.5.5", "fallback"
+		}
+		checker.restart = func(server string) error {
+			restarts.Add(1)
+			switchedTo = server
+			return nil
+		}
+
+		// 1st and 2nd failure: transient -> must NOT restart
+		if checker.CheckHealth() || checker.CheckHealth() || restarts.Load() != 0 {
+			t.Fatalf("transient 1-2 DNS failures on IP node must not restart core (restarts=%d)", restarts.Load())
+		}
+		// 3rd consecutive failure without TUN request-level fallback -> must recover independently even with domain == ""
+		if !checker.CheckHealth() || restarts.Load() != 1 || switchedTo != "223.5.5.5" {
+			t.Fatalf("expected IP node to recover direct DNS to 223.5.5.5 on 3rd failure, restarts=%d switchedTo=%q", restarts.Load(), switchedTo)
+		}
+	})
+
+	t.Run("SingleDomainFailureNeverRestartsHealthyProxyWhenGeneralDNSWorks", func(t *testing.T) {
+		state := benchmarkState(1)
+		state.Nodes[0].Address = "flaky-domain.example.com"
+		state.Nodes[0].Outbound = map[string]any{"type": "anytls", "server": "flaky-domain.example.com", "server_port": 443}
+		state.Settings.Tun = true
+		state.Settings.Mode = "rule"
+
+		manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: "192.168.1.1"}
+		app := &App{store: &Store{state: state}, manager: manager}
+		app.recordPartialProbe(proxyPathResult{tunDNS: errors.New("dns glitch")})
+		app.recordPartialProbe(proxyPathResult{tunDNS: errors.New("dns glitch")})
+
+		var restarts atomic.Int32
+		checker := newDirectDNSHealthChecker(app)
+		checker.getFingerprint = func() networkFingerprint {
+			return networkFingerprint{IfIndex: 3, LocalIP: "192.168.0.5", DNS: "192.168.1.1"}
+		}
+		checker.invalidateCache = nil
+		checker.probeHost = func(server, host string) (time.Duration, bool) {
+			return 0, false // only flaky-domain.example.com fails
+		}
+		checker.probeDNS = func(server string) (time.Duration, bool) {
+			return 10 * time.Millisecond, true // 192.168.1.1 still resolves general domains fine!
+		}
+		checker.resolvePlan = func() (string, string) {
+			return "223.5.5.5", "fallback"
+		}
+		checker.restart = func(string) error {
+			restarts.Add(1)
+			return nil
+		}
+
+		if checker.CheckHealth() || restarts.Load() != 0 {
+			t.Fatalf("must NEVER restart core when 192.168.1.1 general DNS still works and only 1 domain failed, restarts=%d", restarts.Load())
+		}
+	})
+
+	t.Run("DomainNodeHealthyProxyRecoversWithoutLeakingDomainToPublicFallback", func(t *testing.T) {
+		state := benchmarkState(1)
+		state.Nodes[0].Address = "secret-entry.example.com"
+		state.Nodes[0].Outbound = map[string]any{"type": "anytls", "server": "secret-entry.example.com", "server_port": 443}
+		state.Settings.Tun = true
+
+		manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: "192.168.1.1"}
+		app := &App{store: &Store{state: state}, manager: manager}
+		// Simulate 2 consecutive TUN DNS partial failures while proxy outbound itself is healthy (outage == false)
+		app.recordPartialProbe(proxyPathResult{tunDNS: errors.New("直连域名解析超时")})
+		app.recordPartialProbe(proxyPathResult{tunDNS: errors.New("直连域名解析超时")})
+		if app.recentOutage() {
+			t.Fatal("partial TUN DNS failure must not mark proxy outbound as outage")
+		}
+		if !app.recentTunDNSOutage() {
+			t.Fatal("2 consecutive TUN DNS failures must mark recentTunDNSOutage")
+		}
+
+		var restarts atomic.Int32
+		checker := newDirectDNSHealthChecker(app)
+		checker.getFingerprint = func() networkFingerprint {
+			return networkFingerprint{IfIndex: 3, LocalIP: "192.168.0.5", DNS: "192.168.1.1"}
+		}
+		checker.invalidateCache = nil
+		checker.probeHost = func(server, host string) (time.Duration, bool) {
+			if server == "223.5.5.5" {
+				t.Fatalf("must NEVER broadcast private node domain %q to public fallback DNS %s", host, server)
+			}
+			return 0, false // 192.168.1.1 is dead
+		}
+		checker.probeDNS = func(server string) (time.Duration, bool) {
+			return 15 * time.Millisecond, server == "223.5.5.5"
+		}
+		checker.resolvePlan = func() (string, string) {
+			return "223.5.5.5", "fallback"
+		}
+		checker.restart = func(server string) error {
+			restarts.Add(1)
+			return nil
+		}
+
+		if !checker.CheckHealth() || restarts.Load() != 1 {
+			t.Fatalf("expected independent direct DNS recovery when TUN DNS fails repeatedly while proxy is healthy, restarts=%d", restarts.Load())
+		}
+	})
+}
+
+func TestBatch2ProbeTunHostsSurvives1200msBackupDNSFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+
+	lookup := func(pCtx context.Context, _, host string) ([]net.IP, error) {
+		select {
+		case <-time.After(1300 * time.Millisecond): // 1200ms sing-box evaluate + 100ms backup reply
+			return []net.IP{net.ParseIP("183.3.226.35")}, nil
+		case <-pCtx.Done():
+			return nil, pCtx.Err()
+		}
+	}
+	if err := probeTunHosts(ctx, lookup, true, "www.qq.com.", "www.jd.com."); err != nil {
+		t.Fatalf("probeTunHosts truncated 1300ms backup DNS response prematurely: %v", err)
+	}
+}
+
+func TestBatch2ProbeProxyPathFallbackGetsIndependentBudget(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"delay":45}`))
+	}))
+	defer api.Close()
+	origAPI := clashAPIAddress
+	clashAPIAddress = api.Listener.Addr().String()
+	defer func() { clashAPIAddress = origAPI }()
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "first.slow.invalid" || r.URL.Host == "first.slow.invalid" {
+			time.Sleep(220 * time.Millisecond)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		time.Sleep(180 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxySrv.Close()
+	port := testServerPort(t, proxySrv.URL)
+
+	origURLs := tunConnectivityProbeURLs
+	tunConnectivityProbeURLs = []string{
+		"http://fallback1.ok.invalid/generate_204",
+		"http://fallback2.ok.invalid/generate_204",
+		"http://first.slow.invalid/generate_204",
+	}
+	defer func() { tunConnectivityProbeURLs = origURLs }()
+
+	mgr := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}}
+	res := mgr.probeProxyPath(context.Background(), Settings{MixedPort: port}, 320*time.Millisecond)
+	if res.err() != nil {
+		t.Fatalf("expected fallback mixed probe to succeed with independent budget, got err=%v (selector=%v mixed=%v)", res.err(), res.selector, res.mixed)
+	}
+}
+
+func TestBatch2DNSRulesBackupAndFakeIPQueryType(t *testing.T) {
+	realCore := filepath.Join("bin", "sing-box.exe")
+	if _, err := os.Stat(realCore); err != nil {
+		t.Skip("sing-box binary not present in bin/")
+	}
+
+	tmpDir := t.TempDir()
+	node := Node{
+		ID:      "node-1",
+		Name:    "Node1",
+		Type:    "socks",
+		Address: "entry.node.example",
+		Port:    1080,
+		Outbound: map[string]interface{}{
+			"type":        "socks",
+			"server":      "entry.node.example",
+			"server_port": 1080,
+		},
+	}
+	state := PersistState{
+		Nodes:      []Node{node},
+		SelectedID: node.ID,
+		Settings: Settings{
+			Mode:       "rule",
+			MixedPort:  20808,
+			Tun:        true,
+			RuleSource: ruleSourceBuiltin,
+		},
+	}
+	cfg, err := buildSingBoxConfig(state, node, filepath.Join(tmpDir, "cache.db"), false, defaultAutoDNSPlan())
+	if err != nil {
+		t.Fatalf("buildSingBoxConfig: %v", err)
+	}
+	dnsMap := cfg["dns"].(map[string]interface{})
+	rules := dnsMap["rules"].([]map[string]interface{})
+
+	foundKeywordEvaluate := false
+	for _, r := range rules {
+		if r["server"] == "fakeip" {
+			qt := configStringValues(r["query_type"])
+			if !stringSliceContains(qt, "A") || !stringSliceContains(qt, "AAAA") {
+				t.Fatalf("every fakeip rule must restrict query_type to [A, AAAA], got rule: %v", r)
+			}
+		}
+		if r["action"] == "evaluate" && stringSliceContains(configStringValues(r["domain_keyword"]), "bilibili") {
+			foundKeywordEvaluate = true
+		}
+	}
+	if !foundKeywordEvaluate {
+		t.Fatal("expected domestic domain_keyword rule to include direct-backup evaluate fallback")
+	}
+
+	cfgPath := filepath.Join(tmpDir, "sing-box-dns.json")
+	raw, _ := json.MarshalIndent(cfg, "", "  ")
+	if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	absCore, _ := filepath.Abs(realCore)
+	if err := checkCoreConfigExecutable(absCore, tmpDir, cfgPath); err != nil {
+		t.Fatalf("real sing-box check failed on Batch 2 DNS config: %v", err)
+	}
+}

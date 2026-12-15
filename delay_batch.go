@@ -271,19 +271,21 @@ func (m *SingBoxManager) testNodesDelayWithTemporaryCoreConcurrency(nodes []Node
 	if err := cmd.Start(); err != nil {
 		diagCtx, diagCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer diagCancel()
-		check := exec.CommandContext(diagCtx, m.corePath, "check", "-c", configPath)
-		check.Dir = m.rootDir
-		check.Env = directNetworkEnv(os.Environ())
-		hideCommandWindow(check)
-		if out, checkErr := check.CombinedOutput(); checkErr != nil {
+		if out, checkErr := runTransientSingBoxCommand(diagCtx, m.rootDir, m.corePath, directNetworkEnv(os.Environ()), true, "check", "-c", configPath); checkErr != nil {
 			return nil, fmt.Errorf("批量节点测试内核启动失败：%w (%s)", err, trimForLog(string(out)))
 		}
 		return nil, err
+	}
+	batchPID := 0
+	if cmd.Process != nil {
+		batchPID = cmd.Process.Pid
+		registerTransientSingBoxPID(batchPID)
 	}
 	processJob, _ := createKillOnCloseJob(cmd.Process)
 	defer func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+		unregisterTransientSingBoxPID(batchPID)
 		closeKillOnCloseJob(processJob)
 	}()
 
@@ -291,11 +293,7 @@ func (m *SingBoxManager) testNodesDelayWithTemporaryCoreConcurrency(nodes []Node
 	if port, err := waitDelayTestPorts("127.0.0.1", ports, delayRuntime.portWait); err != nil {
 		diagCtx, diagCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer diagCancel()
-		check := exec.CommandContext(diagCtx, m.corePath, "check", "-c", configPath)
-		check.Dir = m.rootDir
-		check.Env = directNetworkEnv(os.Environ())
-		hideCommandWindow(check)
-		if out, checkErr := check.CombinedOutput(); checkErr != nil {
+		if out, checkErr := runTransientSingBoxCommand(diagCtx, m.rootDir, m.corePath, directNetworkEnv(os.Environ()), true, "check", "-c", configPath); checkErr != nil {
 			return nil, fmt.Errorf("批量测试代理端口 %d 未就绪且配置检查异常：%w (%s)", port, err, trimForLog(string(out)))
 		}
 		return nil, fmt.Errorf("批量测试代理端口 %d 未就绪：%w", port, err)

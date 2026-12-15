@@ -68,6 +68,7 @@ type App struct {
 	lastProbeDiagnostic             time.Time
 	lastProbeFallback               time.Time
 	proxyOutageStreak               int
+	tunDNSOutageStreak              int
 	tunConnectivityConsecutiveFails int
 	proxyProbeWindow                [proxyProbeWindowSize]bool
 	proxyProbeWindowLen             int
@@ -802,37 +803,42 @@ func (a *App) State() (result RuntimeState) {
 		state.SelectedID = ""
 	}
 	exitIP, exitCountry, exitMismatch := a.currentExitInfo()
+	var disabledMapPorts []int
+	if a.manager != nil && a.manager.Running() {
+		disabledMapPorts = a.manager.DisabledProxyMapPorts()
+	}
 	return RuntimeState{
-		Running:              a.manager != nil && a.manager.Running(),
-		StartupPending:       a.isStartupRestorePending(),
-		AppVersion:           AppVersion,
-		AppLatestVersion:     appLatestVersion,
-		AppUpdateAvailable:   appUpdateAvailable,
-		AppReleaseNotes:      appReleaseNotes,
-		CoreVersion:          a.coreVersion(),
-		CoreLatestVersion:    latestCoreVersion,
-		CoreUpdateAvailable:  coreUpdateAvailable,
-		ListenURL:            "127.0.0.1",
-		SelectedID:           state.SelectedID,
-		UploadRate:           traffic.UploadRate,
-		DownloadRate:         traffic.DownloadRate,
-		Settings:             state.Settings,
-		RulePresets:          RulePresets(),
-		Nodes:                nodes,
-		Groups:               groups,
-		Logs:                 a.stateLogsPreview(),
-		ConfigMode:           configMode,
-		TunActive:            tunActive,
-		TunStatus:            tunStatus,
-		CircuitBreakerActive: a.isCircuitBreakerActive(),
-		CircuitBreakerReason: a.circuitBreakerReason(),
-		NetworkHealthStatus:  healthStatus,
-		NetworkHealthTitle:   healthTitle,
-		NetworkHealthMessage: healthMessage,
-		NetworkFaultSeq:      healthSeq,
-		ExitIP:               exitIP,
-		ExitCountry:          exitCountry,
-		ExitMismatch:         exitMismatch,
+		Running:               a.manager != nil && a.manager.Running(),
+		StartupPending:        a.isStartupRestorePending(),
+		AppVersion:            AppVersion,
+		AppLatestVersion:      appLatestVersion,
+		AppUpdateAvailable:    appUpdateAvailable,
+		AppReleaseNotes:       appReleaseNotes,
+		CoreVersion:           a.coreVersion(),
+		CoreLatestVersion:     latestCoreVersion,
+		CoreUpdateAvailable:   coreUpdateAvailable,
+		ListenURL:             "127.0.0.1",
+		SelectedID:            state.SelectedID,
+		UploadRate:            traffic.UploadRate,
+		DownloadRate:          traffic.DownloadRate,
+		Settings:              state.Settings,
+		RulePresets:           RulePresets(),
+		Nodes:                 nodes,
+		Groups:                groups,
+		Logs:                  a.stateLogsPreview(),
+		ConfigMode:            configMode,
+		TunActive:             tunActive,
+		TunStatus:             tunStatus,
+		CircuitBreakerActive:  a.isCircuitBreakerActive(),
+		CircuitBreakerReason:  a.circuitBreakerReason(),
+		NetworkHealthStatus:   healthStatus,
+		NetworkHealthTitle:    healthTitle,
+		NetworkHealthMessage:  healthMessage,
+		NetworkFaultSeq:       healthSeq,
+		ExitIP:                exitIP,
+		ExitCountry:           exitCountry,
+		ExitMismatch:          exitMismatch,
+		DisabledProxyMapPorts: disabledMapPorts,
 	}
 }
 
@@ -1775,11 +1781,15 @@ func (a *App) selectNodeLocked(id string, validate func() error) error {
 	if err != nil {
 		a.logger.Error("节点切换失败：%v", err)
 		if !a.manager.Running() {
+			a.clearExitInfo()
+			a.setNetworkHealth("unconfirmed", "出站待核实", "切换失败且内核未在运行，当前出站待确认", false)
+			a.emitState()
 			return errors.Join(errSelectionUnknown, err)
 		}
 		if actual, readErr := a.manager.CurrentOutbound(); readErr != nil || actual != nodeOutboundTag(prevNode) {
 			a.clearExitInfo()
 			a.setNetworkHealth("unconfirmed", "出站待核实", "未确认当前节点，正在等待内核回读", false)
+			a.emitState()
 			return errors.Join(errSelectionUnknown, err)
 		}
 		if reloaded {
@@ -2741,7 +2751,6 @@ func speedTestOptionsForNormalizedSettings(settings Settings, options SpeedTestO
 	}
 	if options.DirectOnly {
 		options.UseSystemProxy = false
-		options.PreferCore = false
 		return options
 	}
 	options.PreferCore = effectiveTun(settings) || isSOCKS5Node(node)
@@ -3139,6 +3148,7 @@ func (a *App) circuitBreakerReason() string {
 func (a *App) resetProxyProbeHealthLocked() {
 	a.tunConnectivityConsecutiveFails = 0
 	a.proxyOutageStreak = 0
+	a.tunDNSOutageStreak = 0
 	a.lastProbeDiagnostic = time.Time{}
 	a.lastProbeFallback = time.Time{}
 	a.proxyProbeWindow = [proxyProbeWindowSize]bool{}
@@ -3153,12 +3163,39 @@ func (a *App) recentOutage() bool {
 	return a.proxyOutageStreak >= 2
 }
 
+func (a *App) recentTunDNSOutage() bool {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+	return a.tunDNSOutageStreak >= 2
+}
+
+func (a *App) recordTunDNSOutcome(failed bool) bool {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+	if failed {
+		a.tunDNSOutageStreak++
+	} else {
+		a.tunDNSOutageStreak = 0
+	}
+	return a.tunDNSOutageStreak >= 2
+}
+
 // 单侧异常不算成功或双路失败，也不能让两次不相邻的失败触发恢复。
 func (a *App) recordPartialProbe(path proxyPathResult) {
 	a.healthMu.Lock()
 	a.proxyOutageStreak = 0
+	shouldCheckDNS := false
+	if path.tunDNS != nil {
+		a.tunDNSOutageStreak++
+		shouldCheckDNS = a.tunDNSOutageStreak >= 2
+	} else {
+		a.tunDNSOutageStreak = 0
+	}
 	a.healthMu.Unlock()
 	a.setNetworkHealth("degraded", path.title(), path.err().Error(), false)
+	if shouldCheckDNS {
+		a.scheduleDNSHealth()
+	}
 }
 
 func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFails int, windowFails int, windowLen int) {
@@ -3234,33 +3271,18 @@ func (a *App) applyRuntimeSelectedNode(state PersistState, reason string) error 
 			return err
 		}
 	} else if err := a.manager.SelectOutboundVerified(selectedTag); err != nil {
-		a.logger.Error("%s：快速切换节点验证失败：%v", reason, err)
-		if healthErr := a.manager.HealthCheck(state.Settings); healthErr != nil {
-			a.logger.Error("%s：内核控制接口异常，正在重启内核恢复：%v", reason, healthErr)
-			if restartErr := a.manager.Restart(state, effectiveTun(state.Settings)); restartErr != nil {
-				a.logger.Error("%s：重启内核恢复失败：%v", reason, restartErr)
-				a.emitState()
-				return restartErr
-			}
+		// SelectOutboundVerified 内部已完成快速尝试 + SelectOutboundReliable 强确认，此处不再重复等待第二次 2.5s 超时，直接按健康状态重建内核恢复。
+		a.logger.Error("%s：Clash API 切换节点验证失败，正在重启内核加载新选择：%v", reason, err)
+		if restartErr := a.manager.Restart(state, effectiveTun(state.Settings)); restartErr != nil {
+			a.logger.Error("%s：重启内核恢复失败：%v", reason, restartErr)
+			a.emitState()
+			return restartErr
+		}
+		if current, readErr := a.manager.CurrentOutbound(); readErr != nil || current != selectedTag {
 			if verifyErr := a.manager.SelectOutboundVerified(selectedTag); verifyErr != nil {
 				a.logger.Error("%s：重启后仍未确认节点切换：%v", reason, verifyErr)
 				a.emitState()
 				return verifyErr
-			}
-		} else {
-			a.logger.Error("%s：控制接口正常但节点未切换，正在强确认切换", reason)
-			if reliableErr := a.manager.SelectOutboundReliable(selectedTag); reliableErr != nil {
-				a.logger.Error("%s：强确认切换失败，正在重启内核加载新选择：%v", reason, reliableErr)
-				if restartErr := a.manager.Restart(state, effectiveTun(state.Settings)); restartErr != nil {
-					a.logger.Error("%s：重启内核加载新选择失败：%v", reason, restartErr)
-					a.emitState()
-					return restartErr
-				}
-				if verifyErr := a.manager.SelectOutboundVerified(selectedTag); verifyErr != nil {
-					a.logger.Error("%s：重启后仍未确认节点切换：%v", reason, verifyErr)
-					a.emitState()
-					return verifyErr
-				}
 			}
 		}
 	}
@@ -3781,18 +3803,7 @@ func (a *App) prepareStartupPorts(state PersistState) error {
 		{name: "本地代理", port: settings.MixedPort},
 		{name: "内核控制", port: clashAPIPort},
 	}
-	if settings.ProxyMap {
-		mappedNodes := proxyMapNodesForSettings(state.Nodes, settings)
-		if err := validateProxyMapSettings(settings, len(mappedNodes)); err != nil {
-			return err
-		}
-		for index := range mappedNodes {
-			ports = append(ports, struct {
-				name string
-				port int
-			}{name: "代理映射", port: proxyMapPort(settings, index)})
-		}
-	}
+	// 映射端口在生成运行配置时逐个隔离，不能阻塞主入口或终止其他监听进程。
 	seen := map[int]bool{}
 	uniquePorts := make([]struct {
 		name string
@@ -4120,6 +4131,7 @@ func (a *App) ensureProxyHealth(reason string) {
 	}
 	if probeErr == nil {
 		defer a.proxyOpMu.Unlock()
+		a.recordTunDNSOutcome(false)
 		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		_, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, true)
 		a.setCircuitBreakerActive(false, "")
@@ -4143,6 +4155,7 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
+	a.recordTunDNSOutcome(path.tunDNS != nil)
 	fails, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, false)
 	severeFlapping := windowLen >= proxyProbeSevereMinSamples && windowFails >= proxyProbeSevereFailCount
 	if !a.recentOutage() || (fails < proxyHealthFailThreshold && !severeFlapping) {
@@ -4193,12 +4206,21 @@ func (a *App) ensureProxyHealth(reason string) {
 	}
 
 	if path.tunDNS != nil {
-		if a.lockProbeResult(ctx, pid, state.SelectedID) {
-			a.setNetworkHealth("degraded", "代理出网和 TUN DNS 均异常", "已保留节点，等待直连 DNS 独立复核", false)
-			a.proxyOpMu.Unlock()
-			a.scheduleDNSHealth()
+		// 代理与 DNS 同时异常：先尝试直连 DNS 独立复核；若直连 DNS 实际正常或未触发切换，不死等 DNS，继续检查节点故障切换。
+		dnsSwitched := false
+		if a.dnsChecking.CompareAndSwap(false, true) {
+			dnsSwitched = a.getDirectDNSChecker().CheckHealth()
+			a.dnsChecking.Store(false)
+		} else {
+			if a.lockProbeResult(ctx, pid, state.SelectedID) {
+				a.setNetworkHealth("degraded", "代理出网和 TUN DNS 均异常", "正在并发执行直连 DNS 独立复核", false)
+				a.proxyOpMu.Unlock()
+			}
+			return
 		}
-		return
+		if dnsSwitched || !a.probeCurrent(ctx, pid, state.SelectedID) {
+			return
+		}
 	}
 	if state.Settings.AutoFailover {
 		if !a.recoveryInProgress.CompareAndSwap(false, true) {
@@ -4531,14 +4553,10 @@ func (a *App) autoFailoverWithPreempt(ctx context.Context, state PersistState, t
 		return workingNodes[i].delayMS < workingNodes[j].delayMS
 	})
 
-	// 备选测速期间原节点可能已恢复，切换前再确认一次。
-	if path := a.manager.probeProxyPath(ctx, state.Settings, 3*time.Second); !path.outboundFailed() || path.tunDNS != nil {
+	// 备选测速期间原节点可能已恢复，切换前再确认一次；注意此处不再因 path.tunDNS != nil 拦截已测通的候选节点切换。
+	if path := a.manager.probeProxyPath(ctx, state.Settings, 3*time.Second); !path.outboundFailed() {
 		if a.lockProbeResult(ctx, pid, state.SelectedID) {
 			defer a.proxyOpMu.Unlock()
-			if path.outboundFailed() {
-				a.setNetworkHealth("degraded", path.title(), "已保留节点，等待直连 DNS 独立复核", false)
-				return "", nil
-			}
 			if path.err() != nil {
 				a.recordPartialProbe(path)
 				return "", nil
@@ -4595,10 +4613,13 @@ func (a *App) commitAutoFailoverCandidate(ctx context.Context, expectedSelectedI
 	if !latest.Settings.AutoFailover || latest.SelectedID != expectedSelectedID || !shouldRunProxy(latest.Settings) {
 		return false, nil
 	}
-	return true, a.selectNodeLocked(candidate.ID, func() error {
-		probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	var path proxyPathResult
+	err := a.selectNodeLocked(candidate.ID, func() error {
+		const stageTimeout = 3500 * time.Millisecond
+		probeCtx, cancel := context.WithTimeout(ctx, probeProxyPathOuterTimeout(stageTimeout))
 		defer cancel()
-		if err := a.manager.probeProxyPath(probeCtx, latest.Settings, 2500*time.Millisecond).err(); err != nil {
+		path = a.manager.probeProxyPath(probeCtx, latest.Settings, stageTimeout)
+		if err := path.candidateError(); err != nil {
 			return err
 		}
 		if actual, err := a.manager.CurrentOutbound(); err != nil || actual != nodeOutboundTag(candidate) {
@@ -4606,6 +4627,11 @@ func (a *App) commitAutoFailoverCandidate(ctx context.Context, expectedSelectedI
 		}
 		return probeCtx.Err()
 	})
+	if err == nil && path.tunDNS != nil {
+		a.recordPartialProbe(path)
+		a.logger.Info("自动切换：新节点出站已确认，TUN DNS 仍异常，保留新节点并单独复核 DNS")
+	}
+	return true, err
 }
 
 func (a *App) Restart() (err error) {
@@ -4778,7 +4804,7 @@ func (a *App) clearExitInfo() {
 
 func (a *App) verifyActiveExitIPAsync(nodeID string, node Node, settings Settings) {
 	mixedPort := settings.MixedPort
-	if a == nil || a.manager == nil || mixedPort <= 0 {
+	if a == nil || a.ctx == nil || a.manager == nil || mixedPort <= 0 {
 		return
 	}
 	a.clearExitInfo()

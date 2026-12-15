@@ -639,6 +639,7 @@ export namespace main {
 	    exitIp?: string;
 	    exitCountry?: string;
 	    exitMismatch?: string;
+	    disabledProxyMapPorts?: number[];
 	
 	    static createFrom(source: any = {}) {
 	        return new RuntimeState(source);
@@ -676,6 +677,7 @@ export namespace main {
 	        this.exitIp = source["exitIp"];
 	        this.exitCountry = source["exitCountry"];
 	        this.exitMismatch = source["exitMismatch"];
+	        this.disabledProxyMapPorts = source["disabledProxyMapPorts"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

@@ -185,8 +185,7 @@ func (s *Store) selectedDNSHost() (string, string) {
 		return "", ""
 	}
 	host := nodeServerHost(state.Nodes[0])
-	if net.ParseIP(host) != nil || !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home.arpa") {
+	if net.ParseIP(host) != nil || isIntranetOnlyDomain(host) {
 		return state.SelectedID, ""
 	}
 	return state.SelectedID, host

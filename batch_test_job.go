@@ -966,10 +966,16 @@ func startBatchTempCore(ctx context.Context, m *SingBoxManager, nodes []Node, op
 		_ = os.Remove(configPath)
 		return nil, err
 	}
+	batchJobPID := 0
+	if cmd.Process != nil {
+		batchJobPID = cmd.Process.Pid
+		registerTransientSingBoxPID(batchJobPID)
+	}
 	processJob, _ := createKillOnCloseJob(cmd.Process)
 	process := &batchCoreProcess{cmd: cmd, processJob: processJob, exited: make(chan struct{}), configPath: configPath, ports: ports}
 	go func() {
 		_ = cmd.Wait()
+		unregisterTransientSingBoxPID(batchJobPID)
 		close(process.exited)
 	}()
 

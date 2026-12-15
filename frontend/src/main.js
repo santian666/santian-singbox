@@ -2350,6 +2350,7 @@ var ia = ln((an, sn) => {
     if (!force && (s.uiPaused || document.hidden)) return;
     if (window.__sanTianStateLoading) {
       window.__sanTianStateQueued = !0;
+      window.__sanTianStateQueuedForce = Boolean(window.__sanTianStateQueuedForce || force);
       return;
     }
     window.__sanTianStateLoading = !0;
@@ -2361,10 +2362,13 @@ var ia = ln((an, sn) => {
         queueStateRefresh(0);
       } else if (!s.uiPaused || force) Ge(e);
     } finally {
-      ((window.__sanTianStateLoading = !1),
-        !s.uiPaused &&
-          window.__sanTianStateQueued &&
-          ((window.__sanTianStateQueued = !1), setTimeout(() => Me(force).catch(() => {}), 350)));
+      window.__sanTianStateLoading = !1;
+      if (!s.uiPaused && window.__sanTianStateQueued) {
+        const queuedForce = Boolean(window.__sanTianStateQueuedForce);
+        window.__sanTianStateQueued = !1;
+        window.__sanTianStateQueuedForce = !1;
+        setTimeout(() => Me(queuedForce).catch(() => {}), 350);
+      }
     }
   }
   function Ge(e) {
@@ -2400,8 +2404,17 @@ var ia = ln((an, sn) => {
       else if (cb) badgeText = "安全熔断中";
       const isFault = hs === "local_offline" || hs === "node_down" || hs === "core_down";
       const isDegraded = (hs === "degraded" || hs === "unconfirmed") && n;
+      const proxyMapStandalone = Boolean(
+        n &&
+          s.settings &&
+          s.settings.proxyMap &&
+          !s.settings.proxyMapDetour &&
+          !s.settings.systemProxy &&
+          !s.settings.tun &&
+          !s.settings.appProxy,
+      );
       rb.textContent = badgeText;
-      rb.classList.toggle("running", n && !cb && hs === "verified");
+      rb.classList.toggle("running", n && !cb && (hs === "verified" || (proxyMapStandalone && hs === "")));
       rb.classList.toggle("degraded", isDegraded);
       rb.classList.toggle("fault", isFault);
       rb.classList.toggle("circuit-breaker", cb);
@@ -2999,9 +3012,10 @@ var ia = ln((an, sn) => {
             const targetId = x.select;
             if (!s.lastState) return;
             if (s.selectingNodeId === targetId) return;
+            const prevSelectedId = s.lastState.selectedId || "";
             const reqSeq = ++s.selectNodeReqSeq;
             s.selectingNodeId = targetId;
-            Ce(s.lastState.nodes || [], s.lastState.selectedId);
+            Ce(s.lastState.nodes || [], prevSelectedId);
             vn(targetId, reqSeq)
               .then(() => {
                 if (s.selectNodeReqSeq === reqSeq) {
@@ -3016,12 +3030,15 @@ var ia = ln((an, sn) => {
               .catch((y) => {
                 if (s.selectNodeReqSeq === reqSeq) {
                   s.selectingNodeId = "";
+                  const msg = J(y);
                   if (s.lastState) {
-                    s.lastState.selectedId = "";
-                    Ce(s.lastState.nodes || [], "");
+                    const verifiedRollback = String(msg).includes("实际出站已回滚");
+                    const fallbackId = verifiedRollback ? prevSelectedId : "";
+                    s.lastState.selectedId = fallbackId;
+                    Ce(s.lastState.nodes || [], fallbackId);
                   }
-                  queueStateRefresh(0);
-                  P(J(y));
+                  Me(!0).catch(() => {});
+                  P(msg);
                 }
               });
             return;
@@ -3280,13 +3297,19 @@ var ia = ln((an, sn) => {
       n = Boolean(t.proxyMap),
       a = Number(t.proxyMapStartPort || 52001),
       r = it(e),
+      activeRows = r.filter((item) => !item.disabled),
+      disabledCount = r.length - activeRows.length,
       i = r.length ? r[r.length - 1].port : a;
-    ((c("proxyMapCount").textContent = `${r.length} 个映射`),
-      (c("copyProxyMapAll").disabled = Boolean(s.busyKey) || !r.length),
-      c("copyProxyMapSocks5") && (c("copyProxyMapSocks5").disabled = Boolean(s.busyKey) || !r.length),
-      c("exportProxyMapCsv") && (c("exportProxyMapCsv").disabled = Boolean(s.busyKey) || !r.length),
-      (c("proxyMapSummary").textContent = n ? `已启用 ${a}${r.length > 1 ? `-${i}` : ""}` : "未启用"),
-      c("proxyMapSummary").classList.toggle("enabled", n));
+    ((c("proxyMapCount").textContent = disabledCount > 0 ? `${activeRows.length}/${r.length} 个可用` : `${r.length} 个映射`),
+      (c("copyProxyMapAll").disabled = Boolean(s.busyKey) || !activeRows.length),
+      c("copyProxyMapSocks5") && (c("copyProxyMapSocks5").disabled = Boolean(s.busyKey) || !activeRows.length),
+      c("exportProxyMapCsv") && (c("exportProxyMapCsv").disabled = Boolean(s.busyKey) || !activeRows.length),
+      (c("proxyMapSummary").textContent = n
+        ? disabledCount > 0
+          ? `已启用 ${a}${r.length > 1 ? `-${i}` : ""}（已隔离停用 ${disabledCount} 个异常端口）`
+          : `已启用 ${a}${r.length > 1 ? `-${i}` : ""}`
+        : "未启用"),
+      c("proxyMapSummary").classList.toggle("enabled", n && activeRows.length > 0));
     const o = c("proxyMapList"),
       u = o.querySelector(".proxy-map-table-wrap");
     u && (s.proxyMapScrollTop = u.scrollTop);
@@ -3332,19 +3355,26 @@ var ia = ln((an, sn) => {
           const q = r[we],
             K = `${q.node.address}:${q.node.port}`,
             dl = ta(q.node);
+          const portCell = q.disabled
+            ? `<span class="metric bad" title="该节点配置异常，已停用端口监听以防流量串入主节点">${m(q.address)} (已停用)</span>`
+            : `<span class="metric ok copy-value" data-copy-proxy-map="${m(q.address)}" title="点击复制 ${m(q.address)}">${m(q.address)}</span>`;
+          const actionCell = q.disabled
+            ? `<div class="proxy-map-row-actions">
+              <button class="proxy-map-copy" type="button" disabled title="已停用端口不可复制">已停用</button>
+              <button class="proxy-map-copy ghost" type="button" disabled title="已停用端口不可复制">SOCKS5</button>
+            </div>`
+            : `<div class="proxy-map-row-actions">
+              <button class="proxy-map-copy" data-copy-proxy-map="${m(q.address)}" title="复制 127.0.0.1:端口" type="button">复制</button>
+              <button class="proxy-map-copy ghost" data-copy-proxy-socks5="socks5://${m(q.address)}" title="复制 socks5://127.0.0.1:端口" type="button">SOCKS5</button>
+            </div>`;
           be.push(`
         <tr>
           <td class="proxy-map-name"><strong title="${m(q.node.name)}">${m(q.node.name)}</strong></td>
           <td><span class="chip" title="${m(formatProtocolLabel(q.node.type))}">${m(formatProtocolLabel(q.node.type))}</span></td>
           <td class="proxy-map-node-address" title="${m(K)}">${m(K)}</td>
           <td><span class="${Ae(q.node.delayMs)}">${dl}</span></td>
-          <td><span class="metric ok copy-value" data-copy-proxy-map="${m(q.address)}" title="点击复制 ${m(q.address)}">${m(q.address)}</span></td>
-          <td>
-            <div class="proxy-map-row-actions">
-              <button class="proxy-map-copy" data-copy-proxy-map="${m(q.address)}" title="复制 127.0.0.1:端口" type="button">复制</button>
-              <button class="proxy-map-copy ghost" data-copy-proxy-socks5="socks5://${m(q.address)}" title="复制 socks5://127.0.0.1:端口" type="button">SOCKS5</button>
-            </div>
-          </td>
+          <td>${portCell}</td>
+          <td>${actionCell}</td>
         </tr>
       `);
         }
@@ -3442,7 +3472,7 @@ var ia = ln((an, sn) => {
         i = `${n.address}:${n.port}`,
         o = aa(n, r),
         u = Boolean(n.error) || n.urlDelayMs < 0,
-        b = s.testBusyKey === Xt(a, "speed"),
+        b = s.testBusyKeys.has(Xt(a, "speed")) || s.testBusyKey === Xt(a, "speed"),
         S = Ie(n.pingMs, "ms"),
         C = Ie(n.urlDelayMs, "ms"),
         N = na(n.outboundIp),
@@ -3928,17 +3958,22 @@ var ia = ln((an, sn) => {
     return t.length ? (e || []).filter((n) => t.includes(n.groupId || "default")) : e || [];
   }
   function it(e) {
-    var n;
+    var n, st;
     const t = Number(((n = s.settings) == null ? void 0 : n.proxyMapStartPort) || 52001),
       a = Ze(),
+      disabledArr = (((st = s.lastState) == null ? void 0 : st.disabledProxyMapPorts) || []),
+      disabledSet = new Set(Array.isArray(disabledArr) ? disabledArr.map((p) => Number(p)) : []),
       list = a.length ? (e || []).filter((r) => a.includes(r.groupId || "default")) : e || [];
     return list.map((r, i) => {
       const o = t + i;
-      return { node: r, port: o, address: `127.0.0.1:${o}` };
+      return { node: r, port: o, address: `127.0.0.1:${o}`, disabled: disabledSet.has(o) };
     });
   }
+  function activeProxyMapItems(e) {
+    return it(e).filter((t) => !t.disabled);
+  }
   function sr(e) {
-    return it(e).map((t) => t.address).join(`
+    return activeProxyMapItems(e).map((t) => t.address).join(`
 `);
   }
   async function ht(e, t) {
@@ -3962,23 +3997,23 @@ var ia = ln((an, sn) => {
   function copyProxyMapSocks5() {
     var t;
     const nodes = ((t = s.lastState) == null ? void 0 : t.nodes) || [];
-    const r = it(nodes);
+    const r = activeProxyMapItems(nodes);
     if (!r.length) {
-      P("暂无可复制的代理映射");
+      P("暂无可复制的可用代理映射");
       return;
     }
     const txt = r.map((m) => `socks5://${m.address}`).join("\n");
     H("copyProxyMapSocks5", "正在复制SOCKS5映射", async () => {
       await Le(txt);
-      P(`已复制 ${r.length} 条 SOCKS5 链接`);
+      P(`已复制 ${r.length} 条可用 SOCKS5 链接`);
     });
   }
   function exportProxyMapCsv() {
     var t;
     const nodes = ((t = s.lastState) == null ? void 0 : t.nodes) || [];
-    const r = it(nodes);
+    const r = activeProxyMapItems(nodes);
     if (!r.length) {
-      P("暂无可导出的代理映射");
+      P("暂无可导出的可用代理映射");
       return;
     }
     let csv = "\uFEFF序号,代理类型,代理主机,代理端口,代理账号,代理密码,节点备注\r\n";
@@ -4004,11 +4039,11 @@ var ia = ln((an, sn) => {
     ),
       (c("importBtn").disabled = e),
       Y(copyProxyMapAll, W("copyProxyMapAll"), "\u590D\u5236\u4E2D", "\u590D\u5236\u5168\u90E8"),
-      (c("copyProxyMapAll").disabled = e || !it(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+      (c("copyProxyMapAll").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       c("copyProxyMapSocks5") &&
-        (c("copyProxyMapSocks5").disabled = e || !it(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+        (c("copyProxyMapSocks5").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       c("exportProxyMapCsv") &&
-        (c("exportProxyMapCsv").disabled = e || !it(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+        (c("exportProxyMapCsv").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       Y(c("batchDelayTest"), W("batchDelayTest") || s.batchTesting, "\u6D4B\u8BD5\u4E2D", "\u6279\u91CF\u6D4B\u8BD5"),
       (c("batchDelayTest").disabled = e || s.batchTesting),
       (c("stopBatchTest").disabled = !Jt()),
@@ -4310,10 +4345,11 @@ var ia = ln((an, sn) => {
       fastDelay: true,
     };
   }
-  function rawTestOptionsForNode(e) {
+  function rawTestOptionsForNode(e, metric = "") {
     const t = s.currentRawTestOptions || {};
     const networkMode = (c("batchNetworkMode") ? c("batchNetworkMode").value : "local") === "proxy" ? "proxy" : "local";
     const proxyMode = Boolean(t.proxyMode || networkMode === "proxy");
+    const isFastDelay = metric !== "speed";
     if (proxyMode) {
       return {
         trafficMB: Ye().trafficMB,
@@ -4321,7 +4357,7 @@ var ia = ln((an, sn) => {
         useSystemProxy: true,
         directOnly: false,
         proxyMode: true,
-        fastDelay: true,
+        fastDelay: isFastDelay,
       };
     }
     return {
@@ -4330,7 +4366,7 @@ var ia = ln((an, sn) => {
       useSystemProxy: false,
       directOnly: true,
       proxyMode: false,
-      fastDelay: true,
+      fastDelay: isFastDelay,
     };
   }
   function normalizeTestNodeList(e) {
@@ -6908,14 +6944,14 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       u = Xt(e, t, a),
       b = Ye(),
       S = t !== "ip";
-    (S && (s.testBusyKeys.add(o), (s.testBusyKey = u)),
+    (S && (s.testBusyKeys.add(o), s.testBusyKeys.add(u), (s.testBusyKey = u)),
       ne(),
       S && (r.error = ""),
       t === "speed" && ((r.speedRunId = a), (r.downloadMbps = 0), (r.uploadMbps = 0)),
       S && (r.status = t === "speed" ? "正在测速：" + b.trafficMB + "M / " + b.durationSec + "s" : dt(t)),
       se());
     try {
-      const O = await $n(r.raw, t, { ...b, ...rawTestOptionsForNode(r) });
+      const O = await $n(r.raw, t, { ...b, ...rawTestOptionsForNode(r, t) });
       if (!ye(a) || ((C = s.testNodes[e]) == null ? void 0 : C.raw) !== i || (t === "ip" && s.testStopRequested))
         return;
       (t === "ping" &&
@@ -6946,7 +6982,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         n || P($t(t)));
     } finally {
       if (t === "speed" && r.speedRunId === a) delete r.speedRunId;
-      (S && (s.testBusyKeys.delete(o), s.testBusyKey === u && (s.testBusyKey = "")), ne(), se());
+      (S && (s.testBusyKeys.delete(o), s.testBusyKeys.delete(u), s.testBusyKey === u && (s.testBusyKey = "")), ne(), se());
     }
   }
   function Wt(e, t = s.testRunId) {

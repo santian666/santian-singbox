@@ -417,7 +417,11 @@ func (m *SingBoxManager) TestNodeMetricWithProgressAndOptions(node Node, metric 
 		if options.UseSystemProxy {
 			upstreamPort = m.getSOCKS5TestProxyPort()
 		}
-		client, ok, err := buildNativeProxyClientWithUpstreamTimeout(node, upstreamPort, nativeProxyTimeout(options))
+		nativeTimeout := nativeProxyTimeout(options)
+		if metric == "speed" && nativeTimeout < 6*time.Second {
+			nativeTimeout = 6 * time.Second
+		}
+		client, ok, err := buildNativeProxyClientWithUpstreamTimeout(node, upstreamPort, nativeTimeout)
 		if err != nil {
 			return SpeedResult{}, err
 		}
@@ -471,11 +475,7 @@ func (m *SingBoxManager) TestNodeMetricWithProgressAndOptions(node Node, metric 
 
 	checkCtx, checkCancel := context.WithTimeout(context.Background(), delayRuntime.checkTimeout)
 	defer checkCancel()
-	check := exec.CommandContext(checkCtx, delayCorePath, "check", "-c", configPath)
-	check.Dir = m.rootDir
-	check.Env = directNetworkEnv(os.Environ())
-	hideCommandWindow(check)
-	if out, err := check.CombinedOutput(); err != nil {
+	if out, err := runTransientSingBoxCommand(checkCtx, m.rootDir, delayCorePath, directNetworkEnv(os.Environ()), true, "check", "-c", configPath); err != nil {
 		if checkCtx.Err() == context.DeadlineExceeded {
 			return SpeedResult{}, errors.New("节点配置检查超时")
 		}
@@ -490,10 +490,16 @@ func (m *SingBoxManager) TestNodeMetricWithProgressAndOptions(node Node, metric 
 	if err := cmd.Start(); err != nil {
 		return SpeedResult{}, err
 	}
+	testPID := 0
+	if cmd.Process != nil {
+		testPID = cmd.Process.Pid
+		registerTransientSingBoxPID(testPID)
+	}
 	processJob, _ := createKillOnCloseJob(cmd.Process)
 	defer func() {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+		unregisterTransientSingBoxPID(testPID)
 		closeKillOnCloseJob(processJob)
 	}()
 	if err := waitPort("127.0.0.1", port, delayRuntime.portWait); err != nil {
@@ -930,10 +936,12 @@ func buildNativeProxyClientWithUpstreamTimeout(node Node, upstreamPort int, time
 				},
 			}, true, nil
 		}
+		directDialer := directPhysicalProxyDialer{timeout: timeout}
 		return &http.Client{
 			Timeout: timeout,
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyURL(proxyURL),
+				DialContext:           directDialer.DialContext,
 				DisableKeepAlives:     true,
 				TLSHandshakeTimeout:   timeout,
 				ResponseHeaderTimeout: timeout,
@@ -1001,7 +1009,53 @@ func buildSOCKS5Dialer(node Node, upstreamPort int, timeout time.Duration) (prox
 		}
 		return proxy.SOCKS5("tcp", net.JoinHostPort(host, strconv.Itoa(port)), auth, upstream)
 	}
-	return proxy.SOCKS5("tcp", net.JoinHostPort(host, strconv.Itoa(port)), auth, &net.Dialer{Timeout: timeout})
+	return proxy.SOCKS5("tcp", net.JoinHostPort(host, strconv.Itoa(port)), auth, directPhysicalProxyDialer{timeout: timeout})
+}
+
+// directPhysicalProxyDialer 在本地直连测速时通过防 FakeIP 污染解析并绑定物理网卡，
+// 既避免临时粘贴或尚未重载进运行规则的域名节点被解析成 198.18.0.0/15，又免除大流量测速经过 TUN 用户态栈的开销。
+type directPhysicalProxyDialer struct {
+	timeout time.Duration
+}
+
+func (d directPhysicalProxyDialer) Dial(network, addr string) (net.Conn, error) {
+	timeout := d.timeout
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, addr)
+}
+
+func (d directPhysicalProxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	timeout := d.timeout
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
+	}
+	cleanHost := strings.Trim(strings.TrimSpace(host), "[]")
+	if parsedIP := net.ParseIP(cleanHost); parsedIP != nil {
+		if isFakeIPv4(parsedIP) {
+			return nil, fmt.Errorf("目标代理地址属于 TUN FakeIP 保留段，无法用于本地直连测速：%s", cleanHost)
+		}
+		if parsedIP.IsLoopback() || parsedIP.IsUnspecified() {
+			return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
+		}
+		return newDirectPhysicalDialerForTarget(parsedIP, timeout).DialContext(ctx, network, net.JoinHostPort(parsedIP.String(), portStr))
+	}
+	if strings.EqualFold(cleanHost, "localhost") {
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
+	}
+	resolvedIPStr, err := resolveTCPPingAddress(cleanHost)
+	if err != nil {
+		return nil, err
+	}
+	targetIP := net.ParseIP(resolvedIPStr)
+	return newDirectPhysicalDialerForTarget(targetIP, timeout).DialContext(ctx, network, net.JoinHostPort(resolvedIPStr, portStr))
 }
 
 func buildHTTPProxyURL(node Node) (*url.URL, error) {
@@ -1486,8 +1540,10 @@ func (m *multiStreamSpeedMeter) stop() {
 	if m.timer != nil {
 		m.timer.Stop()
 	}
-	m.cancel()
-	m.cancel = nil
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
 }
 
 func (m *multiStreamSpeedMeter) record(n int64) {
@@ -1497,24 +1553,45 @@ func (m *multiStreamSpeedMeter) record(n int64) {
 		n = min(n, m.maxBytes-m.totalBytes)
 	}
 	m.totalBytes += n
-	if m.maxBytes > 0 && m.totalBytes >= m.maxBytes {
+	if m.maxBytes > 0 && m.totalBytes >= m.maxBytes && m.cancel != nil {
 		m.cancel()
+	}
+}
+
+func tuneSpeedTestWorkerTransport(tr *http.Transport) {
+	if tr == nil {
+		return
+	}
+	tr.DisableKeepAlives = false
+	if tr.MaxIdleConnsPerHost < 2 {
+		tr.MaxIdleConnsPerHost = 2
+	}
+	if tr.TLSHandshakeTimeout > 0 && tr.TLSHandshakeTimeout < 8*time.Second {
+		tr.TLSHandshakeTimeout = 8 * time.Second
+	}
+	if tr.ResponseHeaderTimeout > 0 && tr.ResponseHeaderTimeout < 10*time.Second {
+		tr.ResponseHeaderTimeout = 10 * time.Second
 	}
 }
 
 func cloneSpeedTestWorkerClient(base *http.Client) (*http.Client, func()) {
 	if base == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tuneSpeedTestWorkerTransport(tr)
 		return &http.Client{Transport: tr}, tr.CloseIdleConnections
 	}
 	cloned := *base
+	// 带宽测速生命周期由 measureMultiStream 的 ctx 控制，清零延迟测速遗留的短 Timeout，避免大文件传输在 2.5s~4s 被截断。
+	cloned.Timeout = 0
 	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
 		workerTr := tr.Clone()
+		tuneSpeedTestWorkerTransport(workerTr)
 		cloned.Transport = workerTr
 		return &cloned, workerTr.CloseIdleConnections
 	}
 	if base.Transport == nil {
 		workerTr := http.DefaultTransport.(*http.Transport).Clone()
+		tuneSpeedTestWorkerTransport(workerTr)
 		cloned.Transport = workerTr
 		return &cloned, workerTr.CloseIdleConnections
 	}
@@ -1522,12 +1599,18 @@ func cloneSpeedTestWorkerClient(base *http.Client) (*http.Client, func()) {
 }
 
 func (m *multiStreamSpeedMeter) currentMbps() float64 {
+	mbps, _, _ := m.sampleStats()
+	return mbps
+}
+
+func (m *multiStreamSpeedMeter) sampleStats() (mbps float64, totalBytes int64, elapsed time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.start.IsZero() {
-		return 0
+		return 0, m.totalBytes, 0
 	}
-	return mbpsFromBytes(m.totalBytes, time.Since(m.start))
+	elapsed = time.Since(m.start)
+	return mbpsFromBytes(m.totalBytes, elapsed), m.totalBytes, elapsed
 }
 
 func measureMultiStreamDownload(client *http.Client, target string, duration time.Duration, totalLimit int64, sample speedSampleFunc) (float64, error) {
@@ -1582,8 +1665,8 @@ func measureMultiStream(client *http.Client, target string, duration time.Durati
 			defer cleanup()
 			workerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			buf := make([]byte, 64*1024)
-			// 慢速线路从小块开始，避免整个计时窗口都等不到第一次确认。
-			chunk := int64(128_000)
+			// 慢速线路从 32KB 小块起步并复用长连接，确保低带宽节点也能在计时窗口内完成服务端 HTTP 200 确认，同时高速线路按 4 倍快速爬坡至 2MB。
+			chunk := int64(32_000)
 			for ctx.Err() == nil {
 				var err error
 				if upload {
@@ -1615,10 +1698,26 @@ func measureMultiStream(client *http.Client, target string, duration time.Durati
 		<-tickerDone
 	}
 
+	mbps, totalBytes, elapsed := meter.sampleStats()
+	minValidBytes := int64(64 * 1024)
+	if totalLimit > 0 && totalLimit < minValidBytes {
+		minValidBytes = totalLimit
+	}
+	minValidElapsed := min(duration/2, 500*time.Millisecond)
+	reachedLimit := totalLimit > 0 && totalBytes >= totalLimit
+	substantialBytes := totalBytes >= 512*1024 || (totalLimit > 0 && totalBytes >= max(minValidBytes, totalLimit/2))
+
 	if firstErr != nil {
+		// 仅当健康分流已完成足量数据（>=512KB 或过半配额）或满足有效采样时长+64KB 时才保留确认吞吐；若提前异常/EOF 仅收到零星残片，必须返回错误防止虚高假速度。
+		if mbps > 0 && totalBytes >= minValidBytes && (reachedLimit || substantialBytes || elapsed >= minValidElapsed) {
+			return mbps, nil
+		}
 		return 0, firstErr
 	}
-	if mbps := meter.currentMbps(); mbps > 0 {
+	if !upload && totalBytes < minValidBytes && !reachedLimit && elapsed < minValidElapsed {
+		return 0, errors.New("下载测速数据量不足（远端提前关闭连接）")
+	}
+	if mbps > 0 {
 		return mbps, nil
 	}
 	return 0, errors.New("测速未收到有效数据")
@@ -1640,6 +1739,7 @@ func (m *multiStreamSpeedMeter) download(ctx context.Context, client *http.Clien
 		return fmt.Errorf("下载测速响应无效：HTTP %d", resp.StatusCode)
 	}
 	started := false
+	var streamBytes int64
 	for ctx.Err() == nil {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -1647,11 +1747,15 @@ func (m *multiStreamSpeedMeter) download(ctx context.Context, client *http.Clien
 				m.begin()
 				started = true
 			}
+			streamBytes += int64(n)
 			m.record(int64(n))
 		}
 		if readErr == io.EOF {
 			if !started {
 				return errors.New("下载测速响应为空")
+			}
+			if ctx.Err() == nil && streamBytes < 16*1024 && (m.maxBytes <= 0 || m.maxBytes >= 64*1024) {
+				return fmt.Errorf("下载测速远端提前结束（仅返回 %d 字节）", streamBytes)
 			}
 			return nil
 		}

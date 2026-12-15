@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,10 +155,11 @@ type dnsProbeCandidate struct {
 }
 
 type autoDNSPlan struct {
-	Direct       dnsProbeCandidate
-	Remote       dnsProbeCandidate
-	DirectSource string
-	legacyDNS    bool
+	Direct         dnsProbeCandidate
+	Remote         dnsProbeCandidate
+	DirectSource   string
+	IntranetServer string
+	legacyDNS      bool
 }
 
 var rulePresetDefs = map[string][]ruleSetDef{
@@ -264,11 +266,14 @@ func appProxyOnlyTun(settings Settings) bool {
 
 type SingBoxManager struct {
 	mu                     sync.Mutex
+	configFileMu           sync.RWMutex
 	selectionTimer         *time.Timer
+	pendingSelectedTag     string
 	stateMu                sync.RWMutex
 	rootDir                string
 	corePath               string
 	cachePath              string
+	coreVerMu              sync.Mutex
 	coreVer                string
 	latestCoreVer          string
 	latestCoreCheckedAt    time.Time
@@ -287,6 +292,8 @@ type SingBoxManager struct {
 	lastMixedPort          int
 	proxyMapStartPort      int
 	proxyMapPortCount      int
+	disabledProxyMapPorts  map[int]bool
+	disabledProxyMapList   []int
 	runtimeOutboundTags    map[string]struct{}
 	repairedRemovedTags    []string
 	clashSecretMu          sync.Mutex
@@ -294,6 +301,7 @@ type SingBoxManager struct {
 	missingFakeIPLogCount  int
 	lastMissingFakeIPLogAt time.Time
 	runningDirectDNS       string
+	runningDNSFallback     bool
 	lastVerifiedConfigHash string
 	cachedConfigMode       ConfigMode
 	cachedConfigModes      map[string]ConfigMode
@@ -418,7 +426,7 @@ func (m *SingBoxManager) HealthCheck(settings Settings) error {
 	normalizeSettings(&settings)
 	m.mu.Lock()
 	running := m.cmd != nil && m.cmd.Process != nil
-	proxyMapStartPort := m.proxyMapStartPort
+	activePorts := m.activeProxyMapPortsLocked()
 	proxyMapPortCount := m.proxyMapPortCount
 	m.mu.Unlock()
 	if !running {
@@ -434,18 +442,20 @@ func (m *SingBoxManager) HealthCheck(settings Settings) error {
 		if proxyMapPortCount <= 0 {
 			return errors.New("代理映射运行端口未初始化")
 		}
-		var checkPorts []int
-		if proxyMapPortCount <= 8 {
-			checkPorts = sequentialPorts(proxyMapStartPort, proxyMapPortCount)
-		} else {
-			checkPorts = []int{
-				proxyMapStartPort,
-				proxyMapStartPort + proxyMapPortCount/2,
-				proxyMapStartPort + proxyMapPortCount - 1,
+		if len(activePorts) > 0 {
+			var checkPorts []int
+			if len(activePorts) <= 8 {
+				checkPorts = activePorts
+			} else {
+				checkPorts = []int{
+					activePorts[0],
+					activePorts[len(activePorts)/2],
+					activePorts[len(activePorts)-1],
+				}
 			}
-		}
-		if port := firstUnboundTCPPort("127.0.0.1", checkPorts); port != 0 {
-			return fmt.Errorf("代理映射端口 %d 未监听", port)
+			if port := firstUnboundTCPPort("127.0.0.1", checkPorts); port != 0 {
+				return fmt.Errorf("代理映射端口 %d 未监听", port)
+			}
 		}
 	}
 	return nil
@@ -914,11 +924,16 @@ func (m *SingBoxManager) ensureCacheDBSelectedTag(selectedTag string) {
 }
 
 func (m *SingBoxManager) queueSelectedDefault(selectedTag string) {
+	selectedTag = strings.TrimSpace(selectedTag)
+	if selectedTag == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.selectionTimer != nil {
 		m.selectionTimer.Stop()
 	}
+	m.pendingSelectedTag = selectedTag
 	cmd := m.cmd
 	var pending *time.Timer
 	pending = time.AfterFunc(250*time.Millisecond, func() {
@@ -928,6 +943,7 @@ func (m *SingBoxManager) queueSelectedDefault(selectedTag string) {
 			return
 		}
 		m.selectionTimer = nil
+		m.pendingSelectedTag = ""
 		m.syncSelectedDefaultLocked(selectedTag)
 	})
 	m.selectionTimer = pending
@@ -943,7 +959,27 @@ func (m *SingBoxManager) SyncSelectedDefault(selectedTag string) {
 		m.selectionTimer.Stop()
 		m.selectionTimer = nil
 	}
+	m.pendingSelectedTag = ""
 	m.syncSelectedDefaultLocked(selectedTag)
+}
+
+func (m *SingBoxManager) flushPendingSelectedDefaultLocked() {
+	if m.selectionTimer != nil {
+		m.selectionTimer.Stop()
+		m.selectionTimer = nil
+	}
+	pendingTag := strings.TrimSpace(m.pendingSelectedTag)
+	m.pendingSelectedTag = ""
+	if pendingTag == "" {
+		return
+	}
+	if strings.TrimSpace(m.config) != "" {
+		if _, err := os.Stat(m.config); err == nil {
+			m.syncSelectedDefaultLocked(pendingTag)
+			return
+		}
+	}
+	m.writeCacheSelectedTag(pendingTag)
 }
 
 func (m *SingBoxManager) syncSelectedDefaultLocked(selectedTag string) {
@@ -951,12 +987,15 @@ func (m *SingBoxManager) syncSelectedDefaultLocked(selectedTag string) {
 		if m.logger != nil {
 			m.logger.Error("同步节点默认配置失败：%v", err)
 		}
+		m.writeCacheSelectedTag(selectedTag)
 		return
 	}
 	m.writeCacheSelectedTag(selectedTag)
 }
 
 func (m *SingBoxManager) saveSelectorConfigLocked(selectedTag string) error {
+	m.configFileMu.Lock()
+	defer m.configFileMu.Unlock()
 	data, err := os.ReadFile(m.config)
 	if err != nil {
 		return err
@@ -1147,54 +1186,177 @@ func isRetryableNetworkError(err error) bool {
 		strings.TrimSpace(message) == "eof"
 }
 
+func (m *SingBoxManager) DisabledProxyMapPorts() []int {
+	if m == nil {
+		return nil
+	}
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	if len(m.disabledProxyMapList) == 0 {
+		return nil
+	}
+	return append([]int(nil), m.disabledProxyMapList...)
+}
+
+func (m *SingBoxManager) syncDisabledProxyMapListLocked() {
+	var list []int
+	if len(m.disabledProxyMapPorts) > 0 {
+		list = make([]int, 0, len(m.disabledProxyMapPorts))
+		for port, disabled := range m.disabledProxyMapPorts {
+			if disabled && port > 0 {
+				list = append(list, port)
+			}
+		}
+		slices.Sort(list)
+	}
+	m.stateMu.Lock()
+	m.disabledProxyMapList = list
+	m.stateMu.Unlock()
+}
+
+func (m *SingBoxManager) activeProxyMapPortsLocked() []int {
+	if m.proxyMapPortCount <= 0 || m.proxyMapStartPort <= 0 {
+		return nil
+	}
+	all := sequentialPorts(m.proxyMapStartPort, m.proxyMapPortCount)
+	if len(m.disabledProxyMapPorts) == 0 {
+		return all
+	}
+	active := make([]int, 0, len(all))
+	for _, port := range all {
+		if !m.disabledProxyMapPorts[port] {
+			active = append(active, port)
+		}
+	}
+	return active
+}
+
+var transientSingBoxPIDs sync.Map
+
+func registerTransientSingBoxPID(pid int) {
+	if pid > 0 {
+		transientSingBoxPIDs.Store(pid, struct{}{})
+	}
+}
+
+func unregisterTransientSingBoxPID(pid int) {
+	if pid > 0 {
+		transientSingBoxPIDs.Delete(pid)
+	}
+}
+
+func isTransientSingBoxPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	_, ok := transientSingBoxPIDs.Load(pid)
+	return ok
+}
+
+func runTransientSingBoxCommand(ctx context.Context, rootDir, executable string, env []string, combined bool, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, executable, args...)
+	if rootDir != "" {
+		cmd.Dir = rootDir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	hideCommandWindow(cmd)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	if combined {
+		cmd.Stderr = &outBuf
+	} else {
+		cmd.Stderr = &errBuf
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+		registerTransientSingBoxPID(pid)
+	}
+	defer unregisterTransientSingBoxPID(pid)
+	err := cmd.Wait()
+	return outBuf.Bytes(), err
+}
+
+func (m *SingBoxManager) resetCoreVersionCache() {
+	m.stateMu.Lock()
+	m.coreVer = ""
+	m.coreMissingUntil = time.Time{}
+	m.coreVersionFailedUntil = time.Time{}
+	m.stateMu.Unlock()
+}
+
 func (m *SingBoxManager) CoreVersion() string {
-	m.mu.Lock()
+	m.stateMu.RLock()
 	if m.coreVer != "" {
 		ver := m.coreVer
-		m.mu.Unlock()
+		m.stateMu.RUnlock()
 		return ver
 	}
 	now := time.Now()
 	if !m.coreMissingUntil.IsZero() && now.Before(m.coreMissingUntil) {
-		m.mu.Unlock()
+		m.stateMu.RUnlock()
 		return "未安装"
 	}
 	if !m.coreVersionFailedUntil.IsZero() && now.Before(m.coreVersionFailedUntil) {
-		m.mu.Unlock()
+		m.stateMu.RUnlock()
 		return "未知"
 	}
 	corePath := m.corePath
 	rootDir := m.rootDir
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
+
+	m.coreVerMu.Lock()
+	defer m.coreVerMu.Unlock()
+
+	m.stateMu.RLock()
+	if m.coreVer != "" {
+		ver := m.coreVer
+		m.stateMu.RUnlock()
+		return ver
+	}
+	now = time.Now()
+	if !m.coreMissingUntil.IsZero() && now.Before(m.coreMissingUntil) {
+		m.stateMu.RUnlock()
+		return "未安装"
+	}
+	if !m.coreVersionFailedUntil.IsZero() && now.Before(m.coreVersionFailedUntil) {
+		m.stateMu.RUnlock()
+		return "未知"
+	}
+	corePath = m.corePath
+	rootDir = m.rootDir
+	m.stateMu.RUnlock()
 
 	if _, err := os.Stat(corePath); err != nil {
-		m.mu.Lock()
+		m.stateMu.Lock()
 		m.coreMissingUntil = time.Now().Add(5 * time.Second)
-		m.mu.Unlock()
+		m.stateMu.Unlock()
 		return "未安装"
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), coreVersionTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, corePath, "version")
-	cmd.Dir = rootDir
-	hideCommandWindow(cmd)
-	out, err := cmd.Output()
+	out, err := runTransientSingBoxCommand(ctx, rootDir, corePath, nil, false, "version")
 	if err != nil {
-		m.mu.Lock()
+		m.stateMu.Lock()
 		m.coreMissingUntil = time.Time{}
 		m.coreVersionFailedUntil = time.Now().Add(10 * time.Second)
-		m.mu.Unlock()
+		m.stateMu.Unlock()
 		return "未知"
 	}
 	version := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-	m.mu.Lock()
+	m.stateMu.Lock()
 	m.coreMissingUntil = time.Time{}
 	m.coreVersionFailedUntil = time.Time{}
 	if version != "" {
 		m.coreVer = version
 	}
-	m.mu.Unlock()
+	m.stateMu.Unlock()
 	if version == "" {
 		return "未知"
 	}
@@ -1278,10 +1440,7 @@ func (candidate *coreUpdateCandidate) Cleanup() {
 func validateCoreCandidate(executable, rootDir, configPath, expectedVersion string, checkConfig bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), coreCandidateTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "version")
-	cmd.Dir = rootDir
-	hideCommandWindow(cmd)
-	out, err := cmd.Output()
+	out, err := runTransientSingBoxCommand(ctx, rootDir, executable, nil, false, "version")
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("新内核版本检查超时（%d 秒）", int(coreCandidateTimeout/time.Second))
@@ -1410,13 +1569,13 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 	}
 	candidate.stagedPath = ""
 	candidate.stagedFiles = nil
-	m.coreVer = ""
+	m.resetCoreVersionCache()
 
 	if wasRunning {
 		if err := m.startLocked(state, ""); err != nil {
 			_ = m.stopLocked(false, cleanupTun, true)
 			rollbackErr := rollbackCoreFiles(swapped)
-			m.coreVer = ""
+			m.resetCoreVersionCache()
 			if rollbackErr != nil {
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("新内核启动失败：%w", err), fmt.Errorf("恢复旧内核文件失败：%w", rollbackErr))
@@ -1429,7 +1588,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 		}
 	}
 	cleanupCoreBackups(swapped)
-	m.coreVer = ""
+	m.resetCoreVersionCache()
 	m.latestCoreVer = candidate.version
 	m.latestCoreCheckedAt = time.Now()
 	m.latestCoreCheckErr = ""
@@ -1461,12 +1620,47 @@ func (m *SingBoxManager) startWithTunRetryLocked(state PersistState, directDNS s
 	return m.startLocked(state, directDNS)
 }
 
+var (
+	errMapStartup     = errors.New("代理映射无法启动")
+	errBatchOutbounds = errors.New("异常出站超过自动隔离范围")
+)
+
 func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error {
 	normalizeSettings(&state.Settings)
-	m.repairedRemovedTags = nil
 	if m.cmd != nil && m.cmd.Process != nil {
 		return errors.New("sing-box 已在运行")
 	}
+	err := m.startRuntimeLocked(state, directDNS)
+	if err == nil || !state.Settings.ProxyMap || (!state.Settings.SystemProxy && !effectiveTun(state.Settings)) {
+		return err
+	}
+	if !errors.Is(err, errMapStartup) && !errors.Is(err, errBatchOutbounds) {
+		return err
+	}
+	// 批量配置损坏或监听失败时只重试一次，不改持久化的节点和映射设置。
+	count := len(proxyMapNodesForSettings(state.Nodes, state.Settings))
+	state.Settings.ProxyMap = false
+	if errors.Is(err, errBatchOutbounds) {
+		selected, _ := findSelectedNode(state.Nodes, state.SelectedID)
+		state.Nodes = []Node{selected}
+	}
+	if retryErr := m.startRuntimeLocked(state, directDNS); retryErr != nil {
+		return errors.Join(err, retryErr)
+	}
+	m.proxyMapStartPort, m.proxyMapPortCount = state.Settings.ProxyMapStartPort, count
+	m.disabledProxyMapPorts = make(map[int]bool, count)
+	for i := 0; i < count; i++ {
+		m.disabledProxyMapPorts[proxyMapPort(state.Settings, i)] = true
+	}
+	m.syncDisabledProxyMapListLocked()
+	m.logger.Error("已临时停用全部 %d 个映射端口，主代理已启动：%v", count, err)
+	return nil
+}
+
+func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string) error {
+	m.repairedRemovedTags = nil
+	m.disabledProxyMapPorts = nil
+	m.syncDisabledProxyMapListLocked()
 	node, ok := findSelectedNode(state.Nodes, state.SelectedID)
 	if !ok {
 		if len(state.Nodes) == 0 {
@@ -1481,8 +1675,24 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	if err := validateProxyMapSettings(state.Settings, len(proxyMapNodes)); err != nil {
 		return err
 	}
-	if err := validateProxyMapPorts(state.Settings, len(proxyMapNodes)); err != nil {
-		return err
+	if state.Settings.ProxyMap {
+		for index := range proxyMapNodes {
+			port := proxyMapPort(state.Settings, index)
+			if !isTCPPortFree("127.0.0.1", port) {
+				if m.disabledProxyMapPorts == nil {
+					m.disabledProxyMapPorts = make(map[int]bool)
+				}
+				m.disabledProxyMapPorts[port] = true
+			}
+		}
+		if count := len(m.disabledProxyMapPorts); count > 0 {
+			m.syncDisabledProxyMapListLocked()
+			state.Settings.disabledMapPorts = m.disabledProxyMapPorts
+			m.logger.Error("已隔离 %d 个被占用的映射端口，其余映射保持原端口", count)
+			if count == len(proxyMapNodes) && !state.Settings.SystemProxy && !effectiveTun(state.Settings) {
+				return errors.New("全部映射端口已被占用，请调整映射起始端口")
+			}
+		}
 	}
 	dnsPlan := defaultAutoDNSPlan()
 	if directDNS == "" {
@@ -1490,6 +1700,7 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	} else {
 		dnsPlan.Direct.Server = directDNS
 		dnsPlan.DirectSource = "pinned"
+		dnsPlan.IntranetServer = detectPrivateIntranetDNS()
 	}
 	if err := m.ensureRuleSets(state.Settings); err != nil {
 		return err
@@ -1516,8 +1727,11 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(m.config, data, 0600); err != nil {
-		return err
+	m.configFileMu.Lock()
+	writeErr := atomicWriteFile(m.config, data, 0600)
+	m.configFileMu.Unlock()
+	if writeErr != nil {
+		return writeErr
 	}
 	externalProxyCount := 0
 	for _, endpoint := range state.Settings.ExternalProxyEndpoints {
@@ -1538,7 +1752,7 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	configHash := m.computeConfigVerificationHash(data)
 	if configHash == "" || configHash != m.lastVerifiedConfigHash {
 		checkErr := m.checkConfig()
-		if checkErr != nil && state.Settings.Tun && unsupportedDNSFallback(checkErr) {
+		if checkErr != nil && unsupportedDNSFallback(checkErr) {
 			// 旧内核不识别 evaluate 时只退回原 DNS 配置，仍须重新校验。
 			dnsPlan.legacyDNS = true
 			config["dns"] = buildDNSConfigForSelected(state.Settings, "proxy", dnsPlan, true, state.Nodes, node)
@@ -1546,8 +1760,11 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(m.config, data, 0600); err != nil {
-				return err
+			m.configFileMu.Lock()
+			writeErr := atomicWriteFile(m.config, data, 0600)
+			m.configFileMu.Unlock()
+			if writeErr != nil {
+				return writeErr
 			}
 			configHash = m.computeConfigVerificationHash(data)
 			checkErr = m.checkConfig()
@@ -1562,7 +1779,13 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 				}
 				if updatedData, readErr := os.ReadFile(m.config); readErr == nil {
 					configHash = m.computeConfigVerificationHash(updatedData)
+					var updatedCfg map[string]interface{}
+					if json.Unmarshal(updatedData, &updatedCfg) == nil {
+						config = updatedCfg
+					}
 				}
+			} else if repairErr != nil && repaired && (outboundErrRegex.MatchString(repairErr.Error()) || endpointErrRegex.MatchString(repairErr.Error())) {
+				return errors.Join(errBatchOutbounds, repairErr)
 			} else {
 				return err
 			}
@@ -1570,13 +1793,21 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 		m.lastVerifiedConfigHash = configHash
 	}
 	if !isTCPPortFree("127.0.0.1", state.Settings.MixedPort) {
+		if owner := m.portConflictOwnerSummary(state.Settings.MixedPort); owner != "" {
+			return fmt.Errorf("本地代理端口 %d 已被占用（%s），请关闭占用程序或在运行设置中修改端口", state.Settings.MixedPort, owner)
+		}
 		return fmt.Errorf("本地代理端口 %d 已被占用，请在运行设置中修改端口或关闭占用该端口的程序", state.Settings.MixedPort)
 	}
 	if !isTCPPortFree("127.0.0.1", clashAPIPort) {
+		if owner := m.portConflictOwnerSummary(clashAPIPort); owner != "" {
+			return fmt.Errorf("内核控制端口 %d 已被占用（%s），请先关闭对应程序后重试", clashAPIPort, owner)
+		}
 		return fmt.Errorf("内核控制端口 %d 已被占用，请停止残留 sing-box 后重试", clashAPIPort)
 	}
 	if effectiveTun(state.Settings) && runtime.GOOS == "windows" {
 		ensureCleanTunBeforeStart(m.logger)
+		// 仅在新 TUN 拉起前清理上一轮遗留的 FakeIP 连接，绝不在新 TUN 接管后再扫表误杀新连接。
+		closeStaleFakeIPTCPConnections(m.logger)
 	}
 	m.ensureCacheDBSelectedTag(nodeOutboundTag(node))
 
@@ -1614,7 +1845,14 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 
 	cleanupTun := effectiveTun(state.Settings)
 	if err := waitPortOrProcessExit("127.0.0.1", state.Settings.MixedPort, startupPortTimeout, done); err != nil {
+		mappingPorts := m.activeProxyMapPortsLocked()
 		reason := m.stopLocked(false, cleanupTun, true)
+		// 内核已退出后原计划监听的映射仍被占用，说明端口在预检之后发生冲突。
+		for _, port := range mappingPorts {
+			if !isTCPPortFree("127.0.0.1", port) {
+				return fmt.Errorf("%w：映射端口 %d 在启动期间被占用：%w", errMapStartup, port, errors.Join(err, reason))
+			}
+		}
 		if reason != nil {
 			return fmt.Errorf("sing-box 启动后已退出：%w", reason)
 		}
@@ -1631,26 +1869,39 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 		if err := waitTunReadyOrProcessExit(20*time.Second, done); err != nil {
 			reason := m.stopLocked(false, true, true)
 			if reason != nil {
-				return fmt.Errorf("TUN 未能真实接管系统网络：%v；停止残留进程：%w", err, reason)
+				return errors.Join(fmt.Errorf("TUN 未能真实接管系统网络：%w", err), fmt.Errorf("停止残留进程：%w", reason))
 			}
 			return fmt.Errorf("TUN 未能真实接管系统网络：%w", err)
 		}
-		closeStaleFakeIPTCPConnections(m.logger)
 		flushWindowsDNSCache(m.logger)
 		m.logger.Info("TUN 已接管系统网络：%s", tunInterfaceName)
 	}
 	if state.Settings.ProxyMap && len(proxyMapNodes) > 0 {
-		ports := sequentialPorts(state.Settings.ProxyMapStartPort, len(proxyMapNodes))
-		port, err := waitPortsOrProcessExit("127.0.0.1", ports, startupPortTimeout, done)
-		if err != nil {
-			_ = m.stopLocked(false, cleanupTun, true)
-			return fmt.Errorf("代理映射端口 %d 未能监听：%w", port, err)
+		ports := m.activeProxyMapPortsLocked()
+		if len(ports) == 0 {
+			// 映射故障只影响映射服务本身：若系统代理或 TUN/应用接管主代理已启用，绝不因映射节点损坏拖垮主代理。
+			if !state.Settings.SystemProxy && !effectiveTun(state.Settings) {
+				_ = m.stopLocked(false, cleanupTun, true)
+				return errors.New("代理映射所选节点配置均无效，未开启任何映射端口")
+			}
+			if m.logger != nil {
+				m.logger.Error("代理映射所选分组节点配置均无效，已停用全部映射端口（主代理继续正常运行）")
+			}
+		} else {
+			port, err := waitPortsOrProcessExit("127.0.0.1", ports, startupPortTimeout, done)
+			if err != nil {
+				_ = m.stopLocked(false, cleanupTun, true)
+				return fmt.Errorf("%w：端口 %d 未能监听：%w", errMapStartup, port, err)
+			}
 		}
 	}
 	if selectedTag := nodeOutboundTag(node); selectedTag != "" {
-		if err := m.SelectOutboundReliable(selectedTag); err != nil {
-			_ = m.stopLocked(false, cleanupTun, true)
-			return fmt.Errorf("启动同步所选节点失败：%w", err)
+		// 启动前配置已设置 default 且对齐过 cache.db；若当前回读已匹配则不再重复发送 PUT 以免打断首波连接。
+		if current, err := m.CurrentOutbound(); err != nil || current != selectedTag {
+			if err := m.SelectOutboundReliable(selectedTag); err != nil {
+				_ = m.stopLocked(false, cleanupTun, true)
+				return fmt.Errorf("启动同步所选节点失败：%w", err)
+			}
 		}
 	}
 	if err := m.ValidateRuntimeSettings(state.Settings); err != nil {
@@ -1677,6 +1928,7 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	modeGlobal := configModeFromConfigDetails(config, "global", state.Settings.ExternalProxyEndpoints, appProxyActive(state.Settings))
 	m.stateMu.Lock()
 	m.runningDirectDNS = dnsPlan.Direct.Server
+	m.runningDNSFallback = dnsPlan.requestFallback(state.Settings)
 	m.cachedConfigModes = map[string]ConfigMode{"rule": modeRule, "global": modeGlobal}
 	if clashMode(state.Settings.Mode) == "global" {
 		m.cachedConfigMode = modeGlobal
@@ -1723,9 +1975,8 @@ func (m *SingBoxManager) restartWithDNS(state PersistState, cleanupTun bool, dir
 	if err := m.stopLocked(false, cleanupTun, waitProcessGone); err != nil {
 		return err
 	}
-	// 只等待新配置实际使用的端口，旧配置独有端口不影响启动。
+	// 只等待必需入口释放；映射端口在生成新配置时逐个检查并隔离。
 	ports := []int{state.Settings.MixedPort, clashAPIPort}
-	ports = append(ports, sequentialPorts(state.Settings.ProxyMapStartPort, nextProxyMapCount)...)
 	if err := waitProxyPortsFree(ports, 3*time.Second); err != nil {
 		return err
 	}
@@ -1748,7 +1999,8 @@ func (m *SingBoxManager) CleanupStale() error {
 	if m.cmd != nil && m.cmd.Process != nil {
 		return nil
 	}
-	pids, err := staleSingBoxPIDsByPath(m.corePath)
+	selfPID := os.Getpid()
+	pids, err := staleSingBoxPIDsForCleanup(m.corePath, selfPID)
 	if err != nil {
 		return fmt.Errorf("查找残留 sing-box 失败：%w", err)
 	}
@@ -1770,10 +2022,10 @@ func (m *SingBoxManager) CleanupStale() error {
 		if m.logger != nil {
 			m.logger.Info("已清理残留 sing-box 进程：%s", strings.Join(stopped, ","))
 		}
-		waitProcessPathGone(m.corePath, 3*time.Second)
+		waitStaleSingBoxGone(m.corePath, selfPID, 3*time.Second)
 	}
-	m.warnForeignSanTianCores()
-	remaining, err := staleSingBoxPIDsByPath(m.corePath)
+	m.warnForeignSanTianCoresIfConflicting()
+	remaining, err := staleSingBoxPIDsForCleanup(m.corePath, selfPID)
 	if err != nil {
 		return fmt.Errorf("复查残留 sing-box 失败：%w", err)
 	}
@@ -1787,18 +2039,66 @@ func (m *SingBoxManager) CleanupStale() error {
 	return nil
 }
 
-// 其他安装目录的进程不归当前实例管理，即使父进程已退出也只提示。
-func (m *SingBoxManager) warnForeignSanTianCores() {
+// 其他安装目录的进程不归当前实例管理，仅在核实到实际占用本实例端口的 PID 属于异目录内核时才精准提示，绝不误报或静默强杀。
+func (m *SingBoxManager) warnForeignSanTianCoresIfConflicting() {
 	if m.logger == nil {
 		return
+	}
+	mixedPort := m.lastMixedPort
+	if mixedPort <= 0 {
+		mixedPort = 20808
 	}
 	processes, err := listProcesses()
 	if err != nil {
 		return
 	}
+	foreignByPID := make(map[int]processInfo)
 	for _, item := range orphanedForeignSanTianCores(m.corePath, processes, sanTianAppExeExists) {
-		m.logger.Info("检测到其他目录的 SanTian 内核（PID %d），未结束该进程。如有端口或网卡冲突，请检查其他实例", item.PID)
+		foreignByPID[item.PID] = item
 	}
+	if len(foreignByPID) == 0 {
+		return
+	}
+	portMap, err := findTCPPortsProcesses("127.0.0.1", []int{clashAPIPort, mixedPort})
+	if err != nil {
+		return
+	}
+	warned := make(map[int]bool)
+	for _, port := range []int{clashAPIPort, mixedPort} {
+		for _, holder := range portMap[port] {
+			if foreign, ok := foreignByPID[holder.PID]; ok && !warned[foreign.PID] {
+				warned[foreign.PID] = true
+				m.logger.Info("检测到端口 %d 被其他目录的 SanTian 内核占用（PID %d，路径 %s），未静默结束该进程；如启动冲突请先关闭对应实例", port, foreign.PID, foreign.Path)
+			}
+		}
+	}
+}
+
+func (m *SingBoxManager) portConflictOwnerSummary(port int) string {
+	holders, err := findTCPPortProcesses("127.0.0.1", port)
+	if err != nil || len(holders) == 0 {
+		return ""
+	}
+	foreignByPID := make(map[int]processInfo)
+	if processes, pErr := listProcesses(); pErr == nil {
+		for _, item := range orphanedForeignSanTianCores(m.corePath, processes, sanTianAppExeExists) {
+			foreignByPID[item.PID] = item
+		}
+	}
+	parts := make([]string, 0, len(holders))
+	seen := make(map[int]bool)
+	for _, h := range holders {
+		if h.PID <= 0 || seen[h.PID] {
+			continue
+		}
+		seen[h.PID] = true
+		if foreign, ok := foreignByPID[h.PID]; ok {
+			parts = append(parts, fmt.Sprintf("其他目录 SanTian 内核 PID=%d [%s]", foreign.PID, filepath.Dir(filepath.Dir(foreign.Path))))
+		} else {
+			parts = append(parts, fmt.Sprintf("进程 %s PID=%d", firstNonEmpty(h.Name, "未知程序"), h.PID))
+		}
+	}
+	return strings.Join(parts, "；")
 }
 
 func sanTianAppExeExists(dir string) bool {
@@ -1808,11 +2108,15 @@ func sanTianAppExeExists(dir string) bool {
 // orphanedForeignSanTianCores 找出可能由其他 SanTian 副本遗留的内核：
 //   - 进程名是 sing-box.exe，路径可读，且与当前内核路径不同；
 //   - 位于某个目录的 bin 子目录下，且该目录里有 SanTian-Singbox.exe（即另一份 SanTian）；
-//   - 父进程不是正在运行的 SanTian-Singbox.exe（避免打断另一个仍在使用的实例）。
+//   - 父进程不存在于当前活跃进程表中，或既不是同名 SanTian-Singbox.exe 也不位于同一安装目录。
 func orphanedForeignSanTianCores(corePath string, processes []processInfo, isSanTianDir func(dir string) bool) []processInfo {
 	target := normalizeAppProxyPath(corePath)
+	byPID := make(map[int]processInfo, len(processes))
 	liveApps := make(map[int]bool)
 	for _, item := range processes {
+		if item.PID > 0 {
+			byPID[item.PID] = item
+		}
 		if strings.EqualFold(item.Name, "SanTian-Singbox.exe") {
 			liveApps[item.PID] = true
 		}
@@ -1830,49 +2134,91 @@ func orphanedForeignSanTianCores(corePath string, processes []processInfo, isSan
 		if !strings.EqualFold(filepath.Base(binDir), "bin") {
 			continue
 		}
-		if isSanTianDir == nil || !isSanTianDir(filepath.Dir(binDir)) {
+		installDir := filepath.Dir(binDir)
+		if isSanTianDir == nil || !isSanTianDir(installDir) {
 			continue
 		}
 		if liveApps[item.ParentPID] {
 			continue
+		}
+		if parent, ok := byPID[item.ParentPID]; ok {
+			parentPath := normalizeAppProxyPath(parent.Path)
+			if parentPath != "" && strings.EqualFold(filepath.Dir(parentPath), normalizeAppProxyPath(installDir)) {
+				continue
+			}
 		}
 		result = append(result, item)
 	}
 	return result
 }
 
-func staleSingBoxPIDsByPath(corePath string) ([]int, error) {
+func staleSingBoxPIDsFromProcesses(corePath string, processes []processInfo, excludeParentPID int, isTransient func(int) bool) []int {
 	target := normalizeAppProxyPath(corePath)
 	if target == "" {
-		return nil, nil
-	}
-	processes, err := listProcesses()
-	if err != nil {
-		return nil, err
+		return nil
 	}
 	pids := make([]int, 0)
 	for _, item := range processes {
 		if item.PID <= 0 || !strings.EqualFold(item.Name, "sing-box.exe") {
 			continue
 		}
+		if excludeParentPID > 0 && item.ParentPID == excludeParentPID {
+			continue
+		}
+		if isTransient != nil && isTransient(item.PID) {
+			continue
+		}
 		if strings.EqualFold(normalizeAppProxyPath(item.Path), target) {
 			pids = append(pids, item.PID)
 		}
 	}
-	return pids, nil
+	return pids
+}
+
+func staleSingBoxPIDsForCleanup(corePath string, selfPID int) ([]int, error) {
+	if normalizeAppProxyPath(corePath) == "" {
+		return nil, nil
+	}
+	processes, err := listProcesses()
+	if err != nil {
+		return nil, err
+	}
+	return staleSingBoxPIDsFromProcesses(corePath, processes, selfPID, isTransientSingBoxPID), nil
+}
+
+func waitStaleSingBoxGone(path string, selfPID int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pids, err := staleSingBoxPIDsForCleanup(path, selfPID)
+		if err == nil && len(pids) == 0 {
+			return
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+}
+
+func staleSingBoxPIDsByPath(corePath string) ([]int, error) {
+	if normalizeAppProxyPath(corePath) == "" {
+		return nil, nil
+	}
+	processes, err := listProcesses()
+	if err != nil {
+		return nil, err
+	}
+	return staleSingBoxPIDsFromProcesses(corePath, processes, 0, isTransientSingBoxPID), nil
 }
 
 func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, waitProcessGone bool) error {
-	if m.selectionTimer != nil {
-		m.selectionTimer.Stop()
-		m.selectionTimer = nil
-	}
+	m.flushPendingSelectedDefaultLocked()
 	m.proxyMapStartPort = 0
 	m.proxyMapPortCount = 0
+	m.disabledProxyMapPorts = nil
+	m.syncDisabledProxyMapListLocked()
 	m.runtimeOutboundTags = nil
 	m.tunActive = false
 	m.stateMu.Lock()
 	m.runningDirectDNS = ""
+	m.runningDNSFallback = false
 	m.stateMu.Unlock()
 	if m.cancel != nil {
 		defer close(m.cancel)
@@ -1883,6 +2229,7 @@ func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, wa
 		if runtime.GOOS == "windows" {
 			if cleanupTun {
 				cleanupTunInterface(m.logger)
+				closeStaleFakeIPTCPConnections(m.logger)
 			}
 			if disableSystemProxy {
 				m.disableSystemProxyIfOwnedLocked()
@@ -1942,6 +2289,7 @@ func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, wa
 	if runtime.GOOS == "windows" {
 		if cleanupTun {
 			cleanupTunInterface(m.logger)
+			closeStaleFakeIPTCPConnections(m.logger)
 		}
 		if disableSystemProxy {
 			m.disableSystemProxyIfOwnedLocked()
@@ -1989,10 +2337,7 @@ func (m *SingBoxManager) checkConfig() error {
 func checkCoreConfigExecutable(executable, rootDir, configPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), configCheckTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "check", "-c", configPath)
-	cmd.Dir = rootDir
-	hideCommandWindow(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := runTransientSingBoxCommand(ctx, rootDir, executable, nil, true, "check", "-c", configPath)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errors.New("sing-box 配置检查超时")
@@ -2000,6 +2345,68 @@ func checkCoreConfigExecutable(executable, rootDir, configPath string) error {
 		return fmt.Errorf("sing-box 配置检查失败：%s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func scrubRemovedInboundFromRules(rules []interface{}, removedInbound string) []interface{} {
+	if removedInbound == "" {
+		return rules
+	}
+	filtered := make([]interface{}, 0, len(rules))
+	for _, r := range rules {
+		rMap, ok := r.(map[string]interface{})
+		if !ok {
+			filtered = append(filtered, r)
+			continue
+		}
+		rawInbounds, hasInbound := rMap["inbound"]
+		if !hasInbound {
+			filtered = append(filtered, r)
+			continue
+		}
+		inbounds := configStringValues(rawInbounds)
+		if len(inbounds) == 0 {
+			filtered = append(filtered, r)
+			continue
+		}
+		kept := make([]string, 0, len(inbounds))
+		removedAny := false
+		for _, ib := range inbounds {
+			if ib == removedInbound {
+				removedAny = true
+				continue
+			}
+			kept = append(kept, ib)
+		}
+		if !removedAny {
+			filtered = append(filtered, r)
+			continue
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		cloned := maps.Clone(rMap)
+		cloned["inbound"] = kept
+		filtered = append(filtered, cloned)
+	}
+	return filtered
+}
+
+func isIsolatedProxyMapBlockRule(rule map[string]interface{}) bool {
+	action, _ := rule["action"].(string)
+	outbound, _ := rule["outbound"].(string)
+	if action != "reject" && outbound != "block" {
+		return false
+	}
+	inbounds := configStringValues(rule["inbound"])
+	if len(inbounds) == 0 {
+		return false
+	}
+	for _, ib := range inbounds {
+		if !strings.HasPrefix(ib, "proxy-map-in-") {
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -2030,7 +2437,9 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 			break
 		}
 
+		m.configFileMu.RLock()
 		data, err := os.ReadFile(m.config)
+		m.configFileMu.RUnlock()
 		if err != nil {
 			break
 		}
@@ -2058,6 +2467,26 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 			cfg[sectionKey] = newItems
 		}
 
+		var removedMapInTag string
+		var disabledMapPort int
+		isProxyMapOutbound := strings.HasPrefix(badTag, "proxy-map-out-")
+		var mapInTag string
+		if isProxyMapOutbound {
+			mapInTag = "proxy-map-in-" + strings.TrimPrefix(badTag, "proxy-map-out-")
+			if inbounds, ok := cfg["inbounds"].([]interface{}); ok {
+				filteredInbounds := make([]interface{}, 0, len(inbounds))
+				for _, ib := range inbounds {
+					if ibMap, ok := ib.(map[string]interface{}); ok && stringFromAny(ibMap["tag"]) == mapInTag {
+						removedMapInTag = mapInTag
+						disabledMapPort = intFromAny(ibMap["listen_port"])
+						continue
+					}
+					filteredInbounds = append(filteredInbounds, ib)
+				}
+				cfg["inbounds"] = filteredInbounds
+			}
+		}
+
 		if outbounds, ok := cfg["outbounds"].([]interface{}); ok {
 			for _, ob := range outbounds {
 				if obMap, ok := ob.(map[string]interface{}); ok && obMap["type"] == "selector" {
@@ -2078,9 +2507,19 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 				filtered := make([]interface{}, 0, len(rules))
 				for _, r := range rules {
 					if rMap, ok := r.(map[string]interface{}); ok && stringFromAny(rMap["outbound"]) == badTag {
+						// 若该映射入站未被移除，绝不直接删路由放行到主节点，改为强制拒绝以严守端口隔离。
+						if isProxyMapOutbound && removedMapInTag == "" && mapInTag != "" {
+							filtered = append(filtered, map[string]interface{}{
+								"inbound": []string{mapInTag},
+								"action":  "reject",
+							})
+						}
 						continue
 					}
 					filtered = append(filtered, r)
+				}
+				if removedMapInTag != "" {
+					filtered = scrubRemovedInboundFromRules(filtered, removedMapInTag)
 				}
 				routeMap["rules"] = filtered
 			}
@@ -2100,17 +2539,34 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 				}
 				dnsMap["servers"] = filteredServers
 			}
-			if len(removedDNSTags) > 0 {
-				if dnsRules, ok := dnsMap["rules"].([]interface{}); ok {
-					filteredDNSRules := make([]interface{}, 0, len(dnsRules))
-					for _, r := range dnsRules {
-						if rMap, ok := r.(map[string]interface{}); ok && removedDNSTags[stringFromAny(rMap["server"])] {
-							continue
+			if dnsRules, ok := dnsMap["rules"].([]interface{}); ok {
+				filteredDNSRules := make([]interface{}, 0, len(dnsRules))
+				for _, r := range dnsRules {
+					if rMap, ok := r.(map[string]interface{}); ok && len(removedDNSTags) > 0 && removedDNSTags[stringFromAny(rMap["server"])] {
+						if isProxyMapOutbound && removedMapInTag == "" && mapInTag != "" {
+							filteredDNSRules = append(filteredDNSRules, map[string]interface{}{
+								"inbound": []string{mapInTag},
+								"action":  "reject",
+							})
 						}
-						filteredDNSRules = append(filteredDNSRules, r)
+						continue
 					}
-					dnsMap["rules"] = filteredDNSRules
+					filteredDNSRules = append(filteredDNSRules, r)
 				}
+				if removedMapInTag != "" {
+					filteredDNSRules = scrubRemovedInboundFromRules(filteredDNSRules, removedMapInTag)
+				}
+				dnsMap["rules"] = filteredDNSRules
+			}
+		}
+		if disabledMapPort > 0 {
+			if m.disabledProxyMapPorts == nil {
+				m.disabledProxyMapPorts = make(map[int]bool)
+			}
+			m.disabledProxyMapPorts[disabledMapPort] = true
+			m.syncDisabledProxyMapListLocked()
+			if m.logger != nil {
+				m.logger.Error("代理映射端口 %d 对应节点配置无效（%s），已停用该映射端口以严防流量串入主节点", disabledMapPort, badTag)
 			}
 		}
 		m.repairedRemovedTags = append(m.repairedRemovedTags, badTag)
@@ -2122,7 +2578,10 @@ func (m *SingBoxManager) tryAutoRepairOutboundConfig(initialErr error, selected 
 		if err != nil {
 			break
 		}
-		if err := atomicWriteFile(m.config, newData, 0600); err != nil {
+		m.configFileMu.Lock()
+		writeErr := atomicWriteFile(m.config, newData, 0600)
+		m.configFileMu.Unlock()
+		if writeErr != nil {
 			break
 		}
 
@@ -2305,6 +2764,7 @@ func (m *SingBoxManager) watchExit(cmd *exec.Cmd, done chan<- error) {
 		m.stateMu.Lock()
 		m.cmd = nil
 		m.runningDirectDNS = ""
+		m.runningDNSFallback = false
 		m.hasCachedConfigMode = false
 		m.cachedConfigMode = ConfigMode{}
 		m.cachedConfigModes = nil
@@ -2315,6 +2775,8 @@ func (m *SingBoxManager) watchExit(cmd *exec.Cmd, done chan<- error) {
 		m.done = nil
 		m.proxyMapStartPort = 0
 		m.proxyMapPortCount = 0
+		m.disabledProxyMapPorts = nil
+		m.syncDisabledProxyMapListLocked()
 	}
 	m.mu.Unlock()
 	closeKillOnCloseJob(processJob)
@@ -2384,6 +2846,9 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 	}
 	if settings.ProxyMap {
 		for index := range proxyMapNodes {
+			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
+				continue
+			}
 			inbounds = append(inbounds, map[string]interface{}{
 				"type":        "mixed",
 				"tag":         proxyMapInboundTag(index),
@@ -2431,6 +2896,9 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 	}
 	if settings.ProxyMap {
 		for index, node := range proxyMapNodes {
+			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
+				continue
+			}
 			proxy := applyOutboundStealthDefaults(sanitizeOutboundForSingBox(node.Outbound))
 			proxy["tag"] = proxyMapOutboundTag(index)
 			if settings.ProxyMapDetour && node.ID != selected.ID && isPlainProxyOutbound(proxy) {
@@ -2491,8 +2959,8 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 		"experimental": map[string]interface{}{
 			"cache_file": cacheFileConfig,
 			"clash_api": map[string]interface{}{
-				"external_controller":        clashAPIAddress,
-				"default_mode":               clashMode(settings.Mode),
+				"external_controller":         clashAPIAddress,
+				"default_mode":                clashMode(settings.Mode),
 				"access_control_allow_origin": []string{},
 			},
 		},
@@ -2559,7 +3027,9 @@ func (m *SingBoxManager) ValidateRuntimeSettings(settings Settings) error {
 }
 
 func (m *SingBoxManager) readRuntimeConfig() (map[string]interface{}, error) {
+	m.configFileMu.RLock()
 	data, err := os.ReadFile(m.config)
+	m.configFileMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2713,7 +3183,7 @@ func hasGlobalModeBlockRule(config map[string]interface{}) bool {
 		if (outbound != "block" && action != "reject") || !ruleAppliesToMode(rule, "global") {
 			continue
 		}
-		if isTunStabilityBlockRule(rule) || isLocalMetadataBlockRule(rule) {
+		if isTunStabilityBlockRule(rule) || isLocalMetadataBlockRule(rule) || isIsolatedProxyMapBlockRule(rule) {
 			continue
 		}
 		return true
@@ -2977,10 +3447,7 @@ func (m *SingBoxManager) ensureCompiledRuleSets(settings Settings) {
 		tmpSRS := srsPath + ".tmp"
 		_ = os.Remove(tmpSRS)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		cmd := exec.CommandContext(ctx, coreBin, "rule-set", "compile", srcPath, "-o", tmpSRS)
-		cmd.Dir = m.rootDir
-		hideCommandWindow(cmd)
-		out, err := cmd.CombinedOutput()
+		out, err := runTransientSingBoxCommand(ctx, m.rootDir, coreBin, nil, true, "rule-set", "compile", srcPath, "-o", tmpSRS)
 		cancel()
 		if err != nil {
 			_ = os.Remove(tmpSRS)
@@ -3710,6 +4177,9 @@ func activeProxyInboundTags(settings Settings, proxyMapCount int) []string {
 	}
 	if settings.ProxyMap && proxyMapCount > 0 {
 		for index := 0; index < proxyMapCount; index++ {
+			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
+				continue
+			}
 			tags = append(tags, proxyMapInboundTag(index))
 		}
 	}
@@ -3796,6 +4266,9 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 	rules = append(rules, buildUniversalAntiLeakRouteRules(settings, activeProxyInboundTags(settings, len(proxyMapNodes)))...)
 	if settings.ProxyMap {
 		for index := range proxyMapNodes {
+			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
+				continue
+			}
 			rules = append(rules, map[string]interface{}{
 				"inbound":  []string{proxyMapInboundTag(index)},
 				"action":   "route",
@@ -4381,19 +4854,6 @@ func validateProxyMapSettings(settings Settings, nodeCount int) error {
 	return nil
 }
 
-func validateProxyMapPorts(settings Settings, nodeCount int) error {
-	if !settings.ProxyMap || nodeCount == 0 {
-		return nil
-	}
-	for index := 0; index < nodeCount; index++ {
-		port := proxyMapPort(settings, index)
-		if !isTCPPortFree("127.0.0.1", port) {
-			return fmt.Errorf("代理映射端口 %d 已被占用，请修改起始端口或关闭占用程序", port)
-		}
-	}
-	return nil
-}
-
 func defaultAutoDNSPlan() autoDNSPlan {
 	return autoDNSPlan{
 		Direct:       dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]},
@@ -4428,6 +4888,10 @@ func unsupportedDNSFallback(err error) bool {
 		strings.Contains(msg, "match_response") || strings.Contains(msg, `unknown field "timeout"`))
 }
 
+func (plan autoDNSPlan) requestFallback(settings Settings) bool {
+	return effectiveTun(settings) && !plan.legacyDNS && plan.Direct.Type == "udp"
+}
+
 func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSPlan, includeRemoteRuleSets bool, nodes []Node, selected Node) map[string]interface{} {
 	dnsPlan = normalizeAutoDNSPlan(dnsPlan)
 	dnsFinal := "remote"
@@ -4445,9 +4909,24 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	} else if settings.FakeDNS {
 		strategy = "ipv4_only"
 	}
+	intranetServer := strings.TrimSpace(dnsPlan.IntranetServer)
+	hasDedicatedIntranetDNS := false
+	if intranetServer != "" && intranetServer != dnsPlan.Direct.Server {
+		if ip := net.ParseIP(intranetServer); ip != nil && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+			hasDedicatedIntranetDNS = true
+		}
+	}
+	directIsPrivate := false
+	if ip := net.ParseIP(dnsPlan.Direct.Server); ip != nil && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		directIsPrivate = true
+	}
+
 	servers := []map[string]interface{}{
 		{"tag": "local", "type": "local"},
 		{"tag": "direct-dns", "type": dnsPlan.Direct.Type, "server": dnsPlan.Direct.Server},
+	}
+	if hasDedicatedIntranetDNS {
+		servers = append(servers, map[string]interface{}{"tag": "intranet-dns", "type": "udp", "server": intranetServer})
 	}
 	if dnsFinal == "remote" {
 		servers = append(servers, map[string]interface{}{"tag": "remote", "type": dnsPlan.Remote.Type, "server": dnsPlan.Remote.Server, "detour": final})
@@ -4464,6 +4943,9 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	if settings.ProxyMap {
 		proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
 		for index := range proxyMapNodes {
+			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
+				continue
+			}
 			dnsTag := proxyMapDNSTag(index)
 			servers = append(servers, map[string]interface{}{
 				"tag":    dnsTag,
@@ -4507,6 +4989,45 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
+	// 严格隔离纯内网/本地保留后缀（.lan / .local / .internal / .home.arpa / localhost）：
+	// 1. 若存在物理私网网关 DNS（intranet-dns 或私网 direct-dns），仅走私网 DNS 解析；
+	// 2. 若当前 direct-dns 已切至公共 DNS（如 223.5.5.5）且无可用私网 DNS，直接本地返回 NXDOMAIN（localhost 返回 127.0.0.1），100% 杜绝内网主机名泄露到公网 DNS。
+	privateLANServer := ""
+	if hasDedicatedIntranetDNS {
+		privateLANServer = "intranet-dns"
+	} else if directIsPrivate {
+		privateLANServer = "direct-dns"
+	}
+	intranetSuffixes := slices.Clone(intranetDomainSuffixes)
+	if privateLANServer != "" {
+		lanRule := map[string]interface{}{
+			"domain":        []string{"localhost"},
+			"domain_suffix": intranetSuffixes,
+			"action":        "route",
+			"server":        privateLANServer,
+		}
+		if !dnsPlan.legacyDNS {
+			lanRule["timeout"] = "1500ms"
+		}
+		dnsRules = append(dnsRules, lanRule)
+	} else {
+		dnsRules = append(dnsRules,
+			map[string]interface{}{
+				"domain":     []string{"localhost"},
+				"query_type": []string{"A"},
+				"action":     "predefined",
+				"rcode":      "NOERROR",
+				"answer":     []string{"localhost. IN A 127.0.0.1"},
+			},
+			map[string]interface{}{
+				"domain":        []string{"localhost"},
+				"domain_suffix": intranetSuffixes,
+				"action":        "predefined",
+				"rcode":         "NXDOMAIN",
+			},
+		)
+	}
+
 	bootstrapDomains := extractNodeServerDomains(nodes)
 	bootstrapSeen := make(map[string]bool, len(bootstrapDomains)+4)
 	for _, d := range bootstrapDomains {
@@ -4528,36 +5049,90 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		}
 	}
 	if len(bootstrapDomains) > 0 {
-		dnsRules = append(dnsRules, map[string]interface{}{
-			"domain": bootstrapDomains,
-			"action": "route",
-			"server": "direct-dns",
-		})
+		intranetBootstrap, publicBootstrap := splitIntranetOnlyDomains(bootstrapDomains)
+		if len(intranetBootstrap) > 0 && privateLANServer != "" {
+			r := map[string]interface{}{"domain": intranetBootstrap, "action": "route", "server": privateLANServer}
+			if !dnsPlan.legacyDNS {
+				r["timeout"] = "1500ms"
+			}
+			dnsRules = append(dnsRules, r)
+		} else if len(intranetBootstrap) > 0 {
+			dnsRules = append(dnsRules, map[string]interface{}{"domain": intranetBootstrap, "action": "predefined", "rcode": "NXDOMAIN"})
+		}
+		if len(publicBootstrap) > 0 {
+			bootstrapRule := map[string]interface{}{
+				"domain": publicBootstrap,
+				"action": "route",
+				"server": "direct-dns",
+			}
+			if !dnsPlan.legacyDNS {
+				bootstrapRule["timeout"] = "2500ms"
+			}
+			dnsRules = append(dnsRules, bootstrapRule)
+		}
 	}
 
 	if directDomains, _ := parseDirectEntries(settings.DirectDomains); len(directDomains) > 0 {
-		dnsRules = append(dnsRules, map[string]interface{}{
-			"domain":        directDomains,
-			"domain_suffix": directDomains,
-			"clash_mode":    "rule",
-			"action":        "route",
-			"server":        "direct-dns",
-		})
+		intranetCustom, otherCustom := splitIntranetOnlyDomains(directDomains)
+		if len(intranetCustom) > 0 {
+			if privateLANServer != "" {
+				r := map[string]interface{}{
+					"domain":        intranetCustom,
+					"domain_suffix": intranetCustom,
+					"clash_mode":    "rule",
+					"action":        "route",
+					"server":        privateLANServer,
+				}
+				if !dnsPlan.legacyDNS {
+					r["timeout"] = "1500ms"
+				}
+				dnsRules = append(dnsRules, r)
+			} else {
+				dnsRules = append(dnsRules, map[string]interface{}{
+					"domain":        intranetCustom,
+					"domain_suffix": intranetCustom,
+					"clash_mode":    "rule",
+					"action":        "predefined",
+					"rcode":         "NXDOMAIN",
+				})
+			}
+		}
+		if len(otherCustom) > 0 {
+			customServer := "direct-dns"
+			if hasDedicatedIntranetDNS {
+				customServer = "intranet-dns"
+			}
+			directRule := map[string]interface{}{
+				"domain":        otherCustom,
+				"domain_suffix": otherCustom,
+				"clash_mode":    "rule",
+				"action":        "route",
+				"server":        customServer,
+			}
+			if !dnsPlan.legacyDNS {
+				directRule["timeout"] = "2500ms"
+			}
+			dnsRules = append(dnsRules, directRule)
+		}
 	}
 
-	dnsRules = append(dnsRules, map[string]interface{}{
+	systemDirectDNSRule := map[string]interface{}{
 		"domain_suffix": []string{
-			"localhost", "local", "lan", "internal", "home.arpa",
 			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
 		},
 		"clash_mode": "rule",
 		"action":     "route",
 		"server":     "direct-dns",
-	})
+	}
+	if !dnsPlan.legacyDNS {
+		systemDirectDNSRule["timeout"] = "2500ms"
+	}
+	dnsRules = append(dnsRules, systemDirectDNSRule)
 
 	if settings.FakeDNS {
 		fakeAIRule := map[string]interface{}{
 			"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
+			"query_type":    []string{"A", "AAAA"},
 			"clash_mode":    "rule",
 			"action":        "route",
 			"server":        "fakeip",
@@ -4576,8 +5151,8 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
-	// 只给明确命中国内公网规则的 TUN A 查询增加备用解析。主站有响应（含 NXDOMAIN）即结束。
-	fallback := settings.Tun && !dnsPlan.legacyDNS && dnsPlan.Direct.Type == "udp"
+	// 只给明确命中国内公网规则的 TUN 查询增加备用解析；自定义直连与内网域名保留在 direct-dns 不外发。
+	fallback := dnsPlan.requestFallback(settings)
 	if fallback {
 		backup := directDNSFallbackCandidates[0]
 		if backup == dnsPlan.Direct.Server {
@@ -4587,9 +5162,12 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	}
 	addDomesticDNS := func(key string, value interface{}) {
 		rule := map[string]interface{}{key: value, "clash_mode": "rule", "action": "route", "server": "direct-dns"}
+		if !dnsPlan.legacyDNS {
+			rule["timeout"] = "2500ms"
+		}
 		if fallback {
 			primary := maps.Clone(rule)
-			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A"}
+			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A", "AAAA"}
 			primary["action"], primary["timeout"] = "evaluate", "1200ms"
 			backup := maps.Clone(primary)
 			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "2s"
@@ -4602,6 +5180,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			if settings.FakeDNS {
 				fakeProxyRule := map[string]interface{}{
 					"rule_set":   "loyalsoldier-proxy",
+					"query_type": []string{"A", "AAAA"},
 					"clash_mode": "rule",
 					"action":     "route",
 					"server":     "fakeip",
@@ -4627,12 +5206,10 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	}
 
 	addDomesticDNS("domain_suffix", []string{"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com"})
-	dnsRules = append(dnsRules,
-		map[string]interface{}{"domain_keyword": []string{
-			"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
-			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
-		}, "clash_mode": "rule", "action": "route", "server": "direct-dns"},
-	)
+	addDomesticDNS("domain_keyword", []string{
+		"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
+		"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
+	})
 
 	if settings.FakeDNS {
 		fakeIPRule := map[string]interface{}{"query_type": []string{"A", "AAAA"}, "action": "route", "server": "fakeip"}
@@ -4647,6 +5224,35 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		"final":    dnsFinal,
 		"strategy": strategy,
 	}
+}
+
+var intranetDomainSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "corp", "intra", "intranet"}
+
+func isIntranetOnlyDomain(raw string) bool {
+	d := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+	if d == "" {
+		return false
+	}
+	if !strings.Contains(d, ".") {
+		return true
+	}
+	for _, suffix := range intranetDomainSuffixes {
+		if d == suffix || strings.HasSuffix(d, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitIntranetOnlyDomains(domains []string) (intranet []string, public []string) {
+	for _, d := range domains {
+		if isIntranetOnlyDomain(d) {
+			intranet = append(intranet, d)
+		} else {
+			public = append(public, d)
+		}
+	}
+	return intranet, public
 }
 
 func extractNodeServerDomains(nodes []Node) []string {

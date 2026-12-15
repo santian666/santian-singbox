@@ -602,6 +602,10 @@ func flushWindowsDNSCache(logger *Logger) {
 	}()
 }
 
+func isSanTianTunLocalIPv4(b *[4]byte) bool {
+	return b != nil && b[0] == 172 && b[1] == 19 && b[2] == 0 && b[3] <= 3
+}
+
 func closeStaleFakeIPTCPConnections(logger *Logger) {
 	var size uint32
 	getTcpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0)
@@ -622,8 +626,14 @@ func closeStaleFakeIPTCPConnections(logger *Logger) {
 	closedCount := 0
 	for i := uint32(0); i < numEntries; i++ {
 		rowPtr := (*mibTcpRow)(unsafe.Pointer(&buf[4+i*rowSize]))
+		localBytes := (*[4]byte)(unsafe.Pointer(&rowPtr.LocalAddr))
 		ipBytes := (*[4]byte)(unsafe.Pointer(&rowPtr.RemoteAddr))
-		if ipBytes[0] == 198 && (ipBytes[1] == 18 || ipBytes[1] == 19) {
+		// 严格限定仅清理绑定在本软件虚拟网卡子网 (172.19.0.0/30) 上的 FakeIP (198.18.0.0/15) 连接，绝不误伤其他代理软件。
+		if isSanTianTunLocalIPv4(localBytes) && ipBytes[0] == 198 && (ipBytes[1] == 18 || ipBytes[1] == 19) {
+			// 跳过 CLOSED(1)、LISTEN(2) 与 TIME_WAIT(11)，仅重置仍处于半开/活跃状态的旧连接。
+			if rowPtr.State == 0 || rowPtr.State == 1 || rowPtr.State == 2 || rowPtr.State == 11 {
+				continue
+			}
 			row := *rowPtr
 			row.State = 12 // MIB_TCP_STATE_DELETE_TCB
 			setRet, _, _ := setTcpEntry.Call(uintptr(unsafe.Pointer(&row)))

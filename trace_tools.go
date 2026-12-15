@@ -75,9 +75,9 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 	case "repair_uwp_loopback":
 		return a.repairUwpLoopback(), nil
 	case "repair_winsock":
-		return a.runNetworkToolCommand("Winsock/LSP 修复", "netsh winsock reset", "Winsock/LSP 已修复，部分系统需要重启后完全生效。"), nil
+		return a.runStackResetTool("Winsock/LSP 修复", []string{"winsock", "reset"}, "Winsock/LSP 已修复，部分系统需要重启后完全生效。", false), nil
 	case "reset_tcpip":
-		return a.runNetworkToolCommand("TCP/IP 协议栈重置", "netsh int ip reset", "TCP/IP 协议栈已重置，部分系统需要重启后完全生效。"), nil
+		return a.runStackResetTool("TCP/IP 协议栈重置", []string{"int", "ip", "reset"}, "TCP/IP 协议栈已重置，部分系统需要重启后完全生效。", true), nil
 	case "cleanup_tun_residual":
 		result = NetworkToolResult{Name: "清理 TUN 残留", Command: "清理并复查 SanTian 虚拟网卡", Success: true}
 		if !a.lockProxyOperation(2 * time.Second) {
@@ -202,9 +202,14 @@ func (a *App) clearProxySettings(residual bool) NetworkToolResult {
 		_, err := runCommandOutput(netshExePath(), "winhttp", "reset", "proxy")
 		result.step("重置 WinHTTP 代理", err)
 	} else {
-		result.Output += "\n跳过：重置 WinHTTP 需要管理员权限"
-		result.Success = false
-		result.ExitCode = 1
+		winhttpOut, winhttpErr := runCommandOutput(netshExePath(), "winhttp", "show", "proxy")
+		if winhttpErr == nil && isWinHTTPProxyDirectOutput(winhttpOut) {
+			result.step("核验 WinHTTP 代理未开启（无需管理员重置）", nil)
+		} else {
+			result.Output += "\n提示：当前用户级系统代理已关闭，但重置或核验系统级 WinHTTP 代理需要管理员权限"
+			result.Success = false
+			result.ExitCode = 1
+		}
 	}
 	if residual {
 		result.step("清理代理环境变量并通知系统", clearProxyEnvironmentVariables(false))
@@ -418,13 +423,15 @@ func (a *App) syncTimeTool() NetworkToolResult {
 
 	if mathAbs(diffSec) > 1.5 && !resynced {
 		steps = append(steps, fmt.Sprintf("⚠ 警告：时间偏差较大（%+.3f 秒）！VMess 等协议要求时差必须在 90 秒内，建议校准系统时间以防代理节点无法握手建连。", diffSec))
+	} else if admin && !resynced {
+		steps = append(steps, "ℹ Windows 时间服务未配置可用同步源，但当前系统时钟偏差已在 1.5 秒安全范围内，不影响任何代理协议握手。")
 	}
 
 	return NetworkToolResult{
 		Name:    "系统时间 NTP 校验与对时",
 		Command: "NTP 123 / w32tm /resync",
 		Output:  strings.Join(steps, "\n"),
-		Success: resynced || (!admin && mathAbs(diffSec) <= 1.5),
+		Success: resynced || mathAbs(diffSec) <= 1.5,
 	}
 }
 
@@ -506,24 +513,54 @@ func queryHttpDate(urlStr string, timeout time.Duration) (time.Time, error) {
 	return http.ParseTime(dateStr)
 }
 
+func parseUwpLoopbackSummary(out string) (int, int, error) {
+	lines := strings.Split(strings.TrimSpace(stripANSI(out)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var c, t int
+		if n, err := fmt.Sscanf(line, "%d/%d", &c, &t); err == nil && n == 2 && c >= 0 && t >= 0 {
+			return c, t, nil
+		}
+	}
+	return 0, 0, errors.New("未读取到 UWP 回环免除统计输出")
+}
+
 func (a *App) repairUwpLoopback() NetworkToolResult {
 	script := `
 $ErrorActionPreference = 'Stop'
+$WarningPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$sids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($p in @(
+  'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings',
+  'Registry::HKEY_USERS\*\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+)) {
+  $items = @(Get-ChildItem -Path $p -ErrorAction SilentlyContinue)
+  foreach ($item in $items) {
+    if ($item.PSChildName) { [void]$sids.Add($item.PSChildName) }
+  }
+}
 $count = 0
-$keys = @(Get-ChildItem -Path 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings')
-foreach ($k in $keys) {
-  & "$env:SystemRoot\System32\CheckNetIsolation.exe" LoopbackExempt -a "-p=$($k.PSChildName)" | Out-Null
+foreach ($sid in $sids) {
+  & "$env:SystemRoot\System32\CheckNetIsolation.exe" LoopbackExempt -a "-p=$sid" 2>$null | Out-Null
   if ($LASTEXITCODE -eq 0) { $count++ }
 }
-Write-Output "$count/$($keys.Count)"
+Write-Output "$count/$($sids.Count)"
 `
 	out, err := runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", script)
 	var count, total int
 	if err == nil {
-		_, err = fmt.Sscanf(out, "%d/%d", &count, &total)
+		count, total, err = parseUwpLoopbackSummary(out)
 	}
 	result := NetworkToolResult{Name: "UWP 应用回环代理免除", Command: "CheckNetIsolation.exe LoopbackExempt -a", Success: true}
-	if err == nil && (total == 0 || count != total) {
+	if err == nil && total == 0 {
+		result.step("当前系统未检测到 UWP 应用容器（0 个），无需配置回环免除", nil)
+		return result
+	}
+	if err == nil && count != total {
 		err = fmt.Errorf("命令成功 %d/%d，请检查应用和权限", count, total)
 	}
 	result.step(fmt.Sprintf("配置 UWP 回环免除（%d 个应用）", total), err)
@@ -670,25 +707,39 @@ func (a *App) fixFirewallRule() NetworkToolResult {
 	return result
 }
 
+func parseIpv6ToggleOutput(out string) string {
+	lines := strings.Split(strings.TrimSpace(stripANSI(out)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		token := strings.TrimSpace(lines[i])
+		if token == "ENABLED" || token == "DISABLED" {
+			return token
+		}
+	}
+	return ""
+}
+
 func (a *App) toggleIpv6Tool() NetworkToolResult {
 	checkScript := `
 $ErrorActionPreference = 'Stop'
-$adapters = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 | Where-Object { $_.Name -notlike "*Wintun*" -and $_.Name -notlike "*SanTian*" })
+$WarningPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$adapters = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 -WarningAction SilentlyContinue | Where-Object { $_.Name -notlike "*Wintun*" -and $_.Name -notlike "*SanTian*" })
 if (!$adapters.Count) { exit 2 }
 $enabled = @($adapters | Where-Object { $_.Enabled -eq $true })
 $target = ($enabled.Count -eq 0)
 foreach ($adapter in $adapters) {
   if ($adapter.Enabled -eq $target) { continue }
-  if ($target) { Enable-NetAdapterBinding -InputObject $adapter }
-  else { Disable-NetAdapterBinding -InputObject $adapter }
+  if ($target) { Enable-NetAdapterBinding -InputObject $adapter -WarningAction SilentlyContinue | Out-Null }
+  else { Disable-NetAdapterBinding -InputObject $adapter -WarningAction SilentlyContinue | Out-Null }
 }
-$after = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 | Where-Object { $_.Name -in $adapters.Name -and $_.Enabled -eq $target })
+$after = @(Get-NetAdapterBinding -ComponentId ms_tcpip6 -WarningAction SilentlyContinue | Where-Object { $_.Name -in $adapters.Name -and $_.Enabled -eq $target })
 if ($after.Count -ne $adapters.Count) { exit 3 }
 if ($target) { Write-Output 'ENABLED' } else { Write-Output 'DISABLED' }
 `
 	out, err := runCommandOutput(systemBinaryPath(`WindowsPowerShell\v1.0\powershell.exe`), "-NoProfile", "-NonInteractive", "-Command", checkScript)
 	result := NetworkToolResult{Name: "IPv6 诊断与一键开关", Command: "切换并回读 IPv6 网卡绑定", Success: true}
-	if err == nil && out != "ENABLED" && out != "DISABLED" {
+	parsedState := parseIpv6ToggleOutput(out)
+	if err == nil && parsedState == "" {
 		err = errors.New("未收到网卡绑定确认")
 	}
 	if err != nil {
@@ -696,12 +747,152 @@ if ($target) { Write-Output 'ENABLED' } else { Write-Output 'DISABLED' }
 		return result
 	}
 	state := "禁用"
-	if out == "ENABLED" {
+	if parsedState == "ENABLED" {
 		state = "启用"
 	}
 	result.step("已核验 IPv6 绑定状态："+state, nil)
 	result.step("刷新 Windows DNS 缓存", flushSystemDNS())
 	clearTestDNSCache()
+	return result
+}
+
+func isWinHTTPProxyDirectOutput(out string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stripANSI(out)))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "proxy server(s)") ||
+		strings.Contains(lower, "代理服务器:") ||
+		strings.Contains(lower, "代理服务器 :") ||
+		strings.Contains(lower, "代理服务器：") ||
+		strings.Contains(lower, "bypass list") ||
+		strings.Contains(lower, "绕过列表") {
+		return false
+	}
+	return strings.Contains(lower, "direct access") ||
+		strings.Contains(lower, "no proxy server") ||
+		strings.Contains(lower, "直接访问") ||
+		strings.Contains(lower, "没有代理服务器")
+}
+
+func netshIPResetCounts(out string) (okCount int, failCount int) {
+	clean := strings.ToLower(strings.TrimSpace(stripANSI(out)))
+	if clean == "" {
+		return 0, 0
+	}
+	okCount = strings.Count(clean, "ok!") + strings.Count(clean, "完成!") + strings.Count(clean, "完成！")
+	failCount = strings.Count(clean, "failed") + strings.Count(clean, "失败")
+	return okCount, failCount
+}
+
+func netshResetError(out string, cmdErr error) error {
+	// 未指明失败项的“拒绝访问”不能推断为系统保留项，保留原始退出错误。
+	if cmdErr != nil {
+		return cmdErr
+	}
+	_, failed := netshIPResetCounts(out)
+	if failed > 0 || strings.Contains(strings.ToLower(out), "access is denied") || strings.Contains(out, "拒绝访问") {
+		return errors.New("网络重置输出包含失败项")
+	}
+	return nil
+}
+
+func (a *App) runStackResetTool(name string, netshArgs []string, successText string, ipReset bool) NetworkToolResult {
+	cmdText := "netsh " + strings.Join(netshArgs, " ")
+	result := NetworkToolResult{Name: name, Command: cmdText, Success: true}
+	if !a.lockProxyOperation(2 * time.Second) {
+		result.step(name, errProxyOperationBusy)
+		return result
+	}
+	defer a.proxyOpMu.Unlock()
+
+	var prevSettings Settings
+	hasPrevSettings := false
+	if a.store != nil {
+		prevSettings = a.store.Snapshot().Settings
+		normalizeSettings(&prevSettings)
+		hasPrevSettings = shouldRunProxy(prevSettings)
+	}
+
+	wasRunning := a.manager != nil && a.manager.Running()
+	if wasRunning {
+		stopErr := a.stopProxyForUser()
+		a.emitState()
+		if stopErr != nil || a.manager.Running() {
+			if stopErr == nil {
+				stopErr = errors.New("未确认代理内核已停止")
+			}
+			result.step("重置系统网络栈前安全停止代理与释放防漏规则", stopErr)
+			return result
+		}
+		a.disableAllKillSwitches()
+		result.step("已安全停止运行中的代理内核并释放 WFP 防护会话", nil)
+	}
+
+	rawOut, err := runCommandOutput(netshExePath(), netshArgs...)
+	cleanOut := strings.TrimSpace(stripANSI(rawOut))
+	err = netshResetError(cleanOut, err)
+	if err != nil && ipReset {
+		if okCount, failCount := netshIPResetCounts(cleanOut); failCount > 0 {
+			cleanOut += fmt.Sprintf("\n协议栈重置未全部完成：成功 %d 项，失败 %d 项。", okCount, failCount)
+		}
+	}
+	if cleanOut != "" {
+		if result.Output != "" {
+			result.Output += "\n"
+		}
+		result.Output += cleanOut
+	}
+	if err != nil {
+		result.Success = false
+		result.ExitCode = 1
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			result.ExitCode = exitErr.ExitCode()
+		}
+		if cleanOut == "" {
+			result.step(name, err)
+		}
+		if wasRunning && hasPrevSettings && a.store != nil {
+			if uErr := a.store.UpdateSettings(prevSettings); uErr != nil {
+				result.Output += fmt.Sprintf("\n【恢复状态】恢复原代理设置失败（%v），请手动检查并重新开启代理。", uErr)
+				a.emitState()
+			} else {
+				if restoreErr := a.startLocked(); restoreErr == nil {
+					a.syncAlwaysOnWFPKillSwitch(prevSettings)
+					a.emitState()
+					result.Output += "\n【恢复状态】底层重置未成功，已自动恢复重置前的代理运行状态。"
+					if a.logger != nil {
+						a.logger.Info("网络工具 [%s] 未成功，已自动恢复重置前的代理运行状态", result.Name)
+					}
+				} else {
+					_ = a.disableStoredProxyEntrances("网络重置失败回退")
+					a.disableAllKillSwitches()
+					a.emitState()
+					result.Output += fmt.Sprintf("\n【恢复状态】底层重置未成功，尝试自动恢复原代理失败（%v），当前代理已保持关闭，请手动重新开启。", restoreErr)
+					if a.logger != nil {
+						a.logger.Error("网络工具 [%s] 失败后恢复原代理失败：%v", result.Name, restoreErr)
+					}
+				}
+			}
+		}
+	} else {
+		if cleanOut == "" {
+			result.step(successText, nil)
+		}
+		if wasRunning {
+			result.Output += "\n【恢复状态】为确保底层网络栈重置安全，原运行中的代理已关闭并保存为关闭状态；建议重启电脑后再手动重新开启系统代理或 TUN。"
+			if a.logger != nil {
+				a.logger.Info("网络工具 [%s] 已完成：原运行中的代理已安全关闭并保存关闭状态", result.Name)
+			}
+		}
+	}
+	if a.logger != nil {
+		if result.Success {
+			a.logger.Info("网络工具完成：%s", result.Name)
+		} else {
+			a.logger.Error("网络工具失败：%s，%s", result.Name, result.Output)
+		}
+	}
 	return result
 }
 

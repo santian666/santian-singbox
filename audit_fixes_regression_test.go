@@ -823,7 +823,14 @@ func TestSingBoxManagerRealStartHealthCheckAndStopNoDeadlock(t *testing.T) {
 	logger := NewLogger(filepath.Join(tmpDir, "test.log"))
 	defer logger.Close()
 
-	mgr := NewSingBoxManager(tmpDir, realCore, cfgPath, cachePath, logger)
+	isolatedCore := filepath.Join(tmpDir, "sing-box.exe")
+	if err := copyFile(realCore, isolatedCore); err != nil {
+		t.Fatal(err)
+	}
+	originalDNSPlan := resolveDirectDNSPlanFunc
+	resolveDirectDNSPlanFunc = func(*Logger) autoDNSPlan { return defaultAutoDNSPlan() }
+	defer func() { resolveDirectDNSPlanFunc = originalDNSPlan }()
+	mgr := NewSingBoxManager(tmpDir, isolatedCore, cfgPath, cachePath, logger)
 	node := Node{
 		ID:      "node-e2e-1",
 		Name:    "E2E-Test",
@@ -884,6 +891,52 @@ func TestSingBoxManagerRealStartHealthCheckAndStopNoDeadlock(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected unauthenticated Clash API request to return 401, got %d", resp.StatusCode)
+	}
+	// 第二个端口被占用时，重启不能阻塞主入口或让第三个端口前移。
+	var occupied net.Listener
+	for attempt := 0; attempt < 20; attempt++ {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if port < 65535 && isTCPPortFree("127.0.0.1", port-1) && isTCPPortFree("127.0.0.1", port+1) {
+			occupied = ln
+			break
+		}
+		_ = ln.Close()
+	}
+	if occupied == nil {
+		t.Fatal("未找到可测试的三个连续端口")
+	}
+	defer occupied.Close()
+	middle := occupied.Addr().(*net.TCPAddr).Port
+	state.Settings.ProxyMap = true
+	state.Settings.ProxyMapStartPort = middle - 1
+	for _, id := range []string{"node-e2e-2", "node-e2e-3"} {
+		other := node
+		other.ID = id
+		state.Nodes = append(state.Nodes, other)
+	}
+	if err := mgr.Restart(state, false); err != nil {
+		t.Fatalf("单个映射冲突导致重启失败：%v", err)
+	}
+	if err := mgr.HealthCheck(state.Settings); err != nil {
+		t.Fatal(err)
+	}
+	if disabled := mgr.DisabledProxyMapPorts(); len(disabled) != 1 || disabled[0] != middle {
+		t.Fatalf("未精确隔离冲突端口：%v", disabled)
+	}
+	cfg, err := mgr.readRuntimeConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := map[string]int{}
+	for _, inbound := range configRules(cfg["inbounds"]) {
+		ports[inbound["tag"].(string)] = int(inbound["listen_port"].(float64))
+	}
+	if ports[proxyMapInboundTag(0)] != middle-1 || ports[proxyMapInboundTag(1)] != 0 || ports[proxyMapInboundTag(2)] != middle+1 {
+		t.Fatalf("映射端口发生错位：%v", ports)
 	}
 	if err := mgr.Stop(); err != nil {
 		t.Fatalf("real SingBoxManager.Stop failed: %v", err)
