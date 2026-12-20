@@ -171,6 +171,84 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 	})
 }
 
+func TestNodeDNSRecoveryAfterConfirmedOutage(t *testing.T) {
+	api := httptest.NewServer(http.NotFoundHandler())
+	defer api.Close()
+	oldAPI, oldDNS := clashAPIAddress, checkTunDNSFunc
+	clashAPIAddress = api.Listener.Addr().String()
+	checkTunDNSFunc = func(context.Context, bool) error { return nil }
+	defer func() { clashAPIAddress, checkTunDNSFunc = oldAPI, oldDNS }()
+	const primary, backup = "192.168.1.1", "223.5.5.5"
+	for _, tc := range []struct {
+		name, host                                      string
+		recoverAt                                       int
+		backupFails, pathRecovered, preempt, wantSwitch bool
+	}{
+		{name: "通用解析正常但节点持续被拒绝", host: "entry.example.com", wantSwitch: true},
+		{name: "备用也解析失败", host: "entry.example.com", backupFails: true},
+		{name: "主解析已恢复", host: "entry.example.com", recoverAt: 2},
+		{name: "备用通过后主解析恢复", host: "entry.example.com", recoverAt: 3},
+		{name: "备用通过后用户接管", host: "entry.example.com", preempt: true},
+		{name: "本地代理已恢复", host: "entry.example.com", pathRecovered: true},
+		{name: "内网节点", host: "entry.lan"},
+		{name: "自定义直连子域", host: "entry.office.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.pathRecovered {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer proxy.Close()
+			oldURLs := tunConnectivityProbeURLs
+			tunConnectivityProbeURLs = []string{"http://a.invalid/", "http://b.invalid/", "http://c.invalid/"}
+			defer func() { tunConnectivityProbeURLs = oldURLs }()
+			state := benchmarkState(1)
+			state.Nodes[0].Outbound = map[string]any{"type": "anytls", "server": tc.host}
+			state.Settings = Settings{Tun: true, Mode: "rule", MixedPort: testServerPort(t, proxy.URL), DirectDomains: "office.example.com"}
+			manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: primary, runningDNSFallback: true}
+			app := &App{store: &Store{state: state}, manager: manager}
+			app.recordProxyProbeResult(state.Settings, false)
+			app.recordProxyProbeResult(state.Settings, false)
+			checker := newDirectDNSHealthChecker(app)
+			checker.getFingerprint, checker.invalidateCache = nil, nil
+			checker.resolvePlan = func() (string, string) { return backup, "fallback" }
+			checker.probeDNS = func(string) (time.Duration, bool) { return time.Millisecond, true }
+			primaryCalls, backupCalls, switches := 0, 0, 0
+			checker.probeHost = func(server, host string) (time.Duration, bool) {
+				if server == primary {
+					primaryCalls++
+					return 0, tc.recoverAt != 0 && primaryCalls >= tc.recoverAt
+				}
+				if server != backup || host != "entry.example.com" {
+					t.Fatalf("不应向 %s 发送 %s", server, host)
+				}
+				backupCalls++
+				if tc.preempt {
+					app.preemptBackgroundChecks()
+				}
+				return time.Millisecond, !tc.backupFails
+			}
+			checker.restart = func(server string) error {
+				if server != backup || primaryCalls < 2 || backupCalls != 1 {
+					t.Fatal("切换前未确认主备对同一节点的解析差异")
+				}
+				switches++
+				return nil
+			}
+			if switched := checker.CheckHealth(); switched != tc.wantSwitch || switches > 1 || (switches == 1) != tc.wantSwitch {
+				t.Fatalf("切换=%v，主复核=%d，备复核=%d，重启=%d", switched, primaryCalls, backupCalls, switches)
+			}
+			wantBackup := tc.wantSwitch || tc.backupFails || tc.preempt || tc.recoverAt == 3
+			if (backupCalls > 0) != wantBackup || backupCalls > 1 || app.recoveryInProgress.Load() {
+				t.Fatalf("备用查询次数=%d，恢复标志=%v", backupCalls, app.recoveryInProgress.Load())
+			}
+		})
+	}
+}
+
 func TestBatch2ProbeTunHostsSurvives1200msBackupDNSFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()

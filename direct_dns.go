@@ -427,7 +427,7 @@ func newDirectDNSHealthChecker(a *App) *directDNSHealthChecker {
 		probeDNS:        probeDirectUDPDNSFunc,
 		probeHost:       probeDirectDNSHost,
 		invalidateCache: invalidateDirectDNSCache,
-		restart: a.restartForDirectDNS,
+		restart:         a.restartForDirectDNS,
 		runningDNS: func() string {
 			if a == nil || a.manager == nil {
 				return ""
@@ -546,6 +546,20 @@ func (c *directDNSHealthChecker) logNoRestartThrottled(reason string, now time.T
 	if c.logInfo != nil {
 		c.logInfo("直连 DNS 暂不切换：%s", reason)
 	}
+}
+
+// 只复核当前节点，不能把订阅里的所有域名交给公共候选 DNS。
+func allowNodeDNSFallback(host string, settings Settings) bool {
+	if host == "" || isIntranetOnlyDomain(host) || net.ParseIP(host) != nil || normalizeDirectDomainItem(host) != host {
+		return false
+	}
+	domains, _ := parseDirectEntries(settings.DirectDomains)
+	for _, d := range domains {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *directDNSHealthChecker) CheckHealth() bool {
@@ -771,38 +785,43 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	}
 	c.mu.Unlock()
 
+	// 出网连续失败时，通用域名可解析并不能证明节点入口也可解析。
+	nodeOutage := outage && domain != "" && c.probeHost != nil
+	requireOutage := nodeOutage || !confirmedDNSOutage
 	// 复测不占操作锁，避免 DNS 超时阻塞手动停止或切换。
 	if a := c.app; a != nil {
-		if epoch != a.operationEpoch.Load() || (!a.recentOutage() && !confirmedDNSOutage) || (probe == nil && c.probeDNS == nil) || running == "" {
+		if epoch != a.operationEpoch.Load() || (requireOutage && !a.recentOutage()) || probe == nil || running == "" {
 			return false
 		}
-		// 保持当前 DNS 与候选 DNS 的判定标准完全一致：
-		// 1. 若候选为物理网卡 DNS 且存在节点域名，统一用 probe (probeHost) 同标准对比；
-		// 2. 若候选为公共备用 DNS（不广播节点私有域名），则当前运行 DNS 也必须同时未通过通用 c.probeDNS，防止仅单个节点域名异常就误判整个 DNS 失效并重启内核。
-		useGeneralProbe := (resolvedSource != "physical" || probe == nil) && c.probeDNS != nil
+		settings, _ := a.store.settingsAndNodeName()
+		// 仅在实际断流时向已选出的单个备用服务器复核公开节点域名。
+		// 普通巡检和仅 TUN DNS 异常仍使用通用域名，避免影响正常会话。
 		evalProbe := probe
-		if useGeneralProbe {
+		if nodeOutage && !allowNodeDNSFallback(domain, settings) {
+			c.logNoRestartThrottled("节点属于受保护域名，不向备用 DNS 发送", now)
+			return false
+		}
+		if !nodeOutage && resolvedSource != "physical" && c.probeDNS != nil {
 			evalProbe = c.probeDNS
 		}
-		if evalProbe == nil {
+		if _, ok := evalProbe(running); ok {
+			c.logNoRestartThrottled("当前 DNS 已通过解析复核", now)
+			return false
+		}
+		if requireOutage && !a.manager.probeProxyPath(a.ctx, settings, 3*time.Second).outboundFailed() {
+			c.logNoRestartThrottled("代理双路失败未复现，保留现有连接", now)
+			return false
+		}
+		if epoch != a.operationEpoch.Load() || (requireOutage && !a.recentOutage()) || a.isQuitting() {
 			return false
 		}
 		if _, ok := evalProbe(resolved); !ok {
 			c.logNoRestartThrottled("候选 DNS 未能解析验证目标", now)
 			return false
 		}
-		if _, ok := evalProbe(running); ok {
-			c.logNoRestartThrottled("当前直连 DNS 通用解析仍正常，避免因单域名异常重启内核", now)
-			return false
-		}
-		if !useGeneralProbe && probe != nil {
+		if nodeOutage {
 			if _, ok := probe(running); ok {
-				return false
-			}
-		}
-		if !confirmedDNSOutage {
-			settings, _ := a.store.settingsAndNodeName()
-			if epoch != a.operationEpoch.Load() || !a.manager.probeProxyPath(a.ctx, settings, 3*time.Second).outboundFailed() {
+				c.logNoRestartThrottled("原 DNS 已恢复节点解析，保留现有连接", now)
 				return false
 			}
 		}
@@ -831,7 +850,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 			return false
 		}
 		id, host := a.store.selectedDNSHost()
-		if a.isQuitting() || (!a.recentOutage() && !confirmedDNSOutage) || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
+		if a.isQuitting() || (requireOutage && !a.recentOutage()) || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
 			selected != id || domain != host || running != a.manager.RunningDirectDNS() {
 			return false
 		}
@@ -852,7 +871,11 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		}
 	}
 	if c.logInfo != nil {
-		c.logInfo("直连 DNS 已切换：%s → %s，已重启内核", running, resolved)
+		if nodeOutage {
+			c.logInfo("节点域名仅备用 DNS 解析成功，直连 DNS 已切换：%s → %s，等待出网复核", running, resolved)
+		} else {
+			c.logInfo("直连 DNS 已切换：%s → %s，已重启内核", running, resolved)
+		}
 	}
 	return true
 }

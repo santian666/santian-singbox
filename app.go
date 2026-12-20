@@ -3200,7 +3200,7 @@ func (a *App) recordPartialProbe(path proxyPathResult) {
 
 func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFails int, windowFails int, windowLen int) {
 	a.healthMu.Lock()
-	defer a.healthMu.Unlock()
+	previousFailures := a.proxyOutageStreak
 
 	a.proxyProbeWindow[a.proxyProbeWindowIndex] = ok
 	a.proxyProbeWindowIndex = (a.proxyProbeWindowIndex + 1) % proxyProbeWindowSize
@@ -3230,7 +3230,12 @@ func (a *App) recordProxyProbeResult(settings Settings, ok bool) (consecutiveFai
 			windowFails++
 		}
 	}
-	return a.tunConnectivityConsecutiveFails, windowFails, a.proxyProbeWindowLen
+	consecutiveFails, windowLen = a.tunConnectivityConsecutiveFails, a.proxyProbeWindowLen
+	a.healthMu.Unlock()
+	if ok && previousFailures > 0 && a.logger != nil {
+		a.logger.Info("出网复核恢复：节点出站和本地代理均已通过，此前连续失败 %d 轮", previousFailures)
+	}
+	return consecutiveFails, windowFails, windowLen
 }
 
 func (a *App) markTunConnectivityHealthy(settings Settings) {

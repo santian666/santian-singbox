@@ -1,4 +1,4 @@
-# Ensure latest sing-box core and companion libraries in bin/
+﻿# 检查并更新 bin 目录中的 sing-box 内核和配套库
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
@@ -49,6 +49,7 @@ try {
     foreach ($asset in $release.assets) {
         if ($asset.name -match 'windows-amd64\.zip$') {
             $assetUrl = [string]$asset.browser_download_url
+            $assetDigest = [string]$asset.digest
             break
         }
     }
@@ -77,10 +78,14 @@ if ($needDownload -and $assetUrl -ne "") {
         $wc = New-Object System.Net.WebClient
         $wc.Headers.Add("User-Agent", "go-singbox-builder")
         $wc.DownloadFile($assetUrl, $tempZip)
+        if ($assetDigest -and $assetDigest -ne ('sha256:' + (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash)) {
+            throw "SHA256 校验失败"
+        }
         Write-Host "[Core Check] Download complete. Extracting..."
 
         New-Item -ItemType Directory -Path $tempExtract -Force | Out-Null
-        Expand-Archive -Path $tempZip -DestinationPath $tempExtract -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($tempZip, $tempExtract)
 
         $foundExe = Get-ChildItem -Path $tempExtract -Filter "sing-box.exe" -Recurse | Select-Object -First 1
         if ($foundExe) {
