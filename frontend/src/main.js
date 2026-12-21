@@ -1603,7 +1603,7 @@ var ia = ln((an, sn) => {
                 <input id="autoStart" type="checkbox" />
                 <span>开机自启动</span>
               </label>
-              <label class="switch" title="系统代理与 TUN 模式下常驻内核动态防 DNS / WebRTC 泄露；开启此项后，TUN 内核异常退出或断联时额外自动阻断非代理外网，防止真实 IP 暴露（纯内存运行，断电重启自动释放不锁网）">
+              <label class="switch" title="完整 TUN 下限制非代理外网连接，内核异常时保留防护。系统代理不接管所有 DNS 和 WebRTC 流量。">
                 <input id="circuitBreaker" type="checkbox" checked />
                 <span>内核级防泄露熔断保护（TUN）</span>
               </label>
@@ -2386,11 +2386,10 @@ var ia = ln((an, sn) => {
     const n = Boolean(e.running),
       a = W("refreshConnections"),
       r = Boolean(s.busyKey);
-    const cb = Boolean(e.circuitBreakerActive),
-      hs = String(e.networkHealthStatus || ""),
+    const hs = String(e.networkHealthStatus || ""),
       fseq = Number(e.networkFaultSeq || 0);
     const startupPending = Boolean(e.startupPending && !n);
-    const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
+    const leakLockActive = Boolean(e.leakLockActive);
     const rb = c("runBadge");
     if (rb) {
       let badgeText = n ? "\u8FD0\u884C\u4E2D" : startupPending ? "正在恢复代理..." : "\u672A\u8FD0\u884C";
@@ -2401,7 +2400,6 @@ var ia = ln((an, sn) => {
       else if (hs === "verified" && n) badgeText = "出网正常";
       else if (hs === "core_down") badgeText = leakLockActive ? "内核异常 · 防漏锁定" : "内核异常";
       else if (hs === "degraded" && n) badgeText = e.networkHealthTitle || "延迟偏高";
-      else if (cb) badgeText = "安全熔断中";
       const isFault = hs === "local_offline" || hs === "node_down" || hs === "core_down";
       const isDegraded = (hs === "degraded" || hs === "unconfirmed") && n;
       const proxyMapStandalone = Boolean(
@@ -2414,10 +2412,9 @@ var ia = ln((an, sn) => {
           !s.settings.appProxy,
       );
       rb.textContent = badgeText;
-      rb.classList.toggle("running", n && !cb && (hs === "verified" || (proxyMapStandalone && hs === "")));
+      rb.classList.toggle("running", n && (hs === "verified" || (proxyMapStandalone && hs === "")));
       rb.classList.toggle("degraded", isDegraded);
       rb.classList.toggle("fault", isFault);
-      rb.classList.toggle("circuit-breaker", cb);
       rb.classList.toggle("working", W("settings") || startupPending || (n && hs === "checking"));
     }
     if (startupPending) {
@@ -2452,10 +2449,6 @@ var ia = ln((an, sn) => {
         faultDlg.classList.add("hidden");
       }
     }
-    (cb &&
-      !s.lastCircuitBreakerActive &&
-      P("【智能分流熔断】海外代理链路异常，已自动拦截海外流量以防直连泄露，国内网络保持正常畅通。"),
-      (s.lastCircuitBreakerActive = cb));
     const proxyJustStarted = n && !s.lastProxyRunning;
     s.lastProxyRunning = n;
     if (proxyJustStarted) {
@@ -6406,8 +6399,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         c("faultAlertKeepLock").addEventListener("click", () => {
           s.lastAckedFaultSeq = Number(s.lastState?.networkFaultSeq || s.lastAckedFaultSeq || 0);
           c("faultAlertDialog")?.classList.add("hidden");
-          const leakLockActive = Boolean(s.settings && s.settings.tun && s.settings.circuitBreaker !== !1);
-          P(leakLockActive ? "已保持断网防漏锁定，保护真实环境不暴露" : "已关闭故障提醒弹窗");
+          P(s.lastState?.leakLockActive ? "已保持 TUN 防漏锁定" : "已关闭故障提醒弹窗");
         }),
       c("connectionSearch").addEventListener("input", (e) => {
         var t;

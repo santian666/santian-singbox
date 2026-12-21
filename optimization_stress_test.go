@@ -688,6 +688,15 @@ func TestCanonicalRegionCodeAndIndependentExitProbeContext(t *testing.T) {
 	defer exitCancel()
 	healthCtx, healthCancel := app.registerProbeContext()
 	defer healthCancel()
+	app.netHealthStatus = "checking"
+	if !app.initialPathProbeRunning() {
+		t.Fatal("首次出网核验期间不应并发重复探测")
+	}
+	app.netHealthStatus = "verified"
+	if app.initialPathProbeRunning() {
+		t.Fatal("仅剩出口地区查询时不能阻止定时探测")
+	}
+	app.netHealthStatus = "checking"
 
 	// Health probe registration must NOT cancel an active exit IP probe.
 	if exitCtx.Err() != nil {
@@ -695,6 +704,9 @@ func TestCanonicalRegionCodeAndIndependentExitProbeContext(t *testing.T) {
 	}
 	// Preempting background checks must cancel BOTH health and exit probes.
 	app.preemptBackgroundChecks()
+	if app.initialPathProbeRunning() {
+		t.Fatal("切换后已取消的旧核验不能阻止新探测")
+	}
 	if healthCtx.Err() == nil || exitCtx.Err() == nil {
 		t.Fatalf("preemptBackgroundChecks must cancel both probes: health=%v exit=%v", healthCtx.Err(), exitCtx.Err())
 	}

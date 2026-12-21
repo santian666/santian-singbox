@@ -265,13 +265,10 @@ func (a *App) refreshTrayMenu() {
 	status := "代理状态：已停止"
 	iconKind := trayIconKindIdle
 	switch {
-	case a.isCircuitBreakerActive():
-		status = "代理状态：⚠️ 安全熔断保护中（国内正常通，外网已拦截）"
-		iconKind = trayIconKindFault
 	case healthStatus == "node_down" || healthStatus == "local_offline" || healthStatus == "core_down":
 		label := strings.TrimSpace(healthTitle)
 		if label == "" {
-			label = "代理异常 · 防漏保护生效中"
+			label = "代理异常" + leakLockTitleSuffix(settings)
 		}
 		status = "代理状态：❌ " + truncateTrayText(label, 24)
 		iconKind = trayIconKindFault

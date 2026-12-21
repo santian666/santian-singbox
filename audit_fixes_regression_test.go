@@ -674,6 +674,7 @@ func TestWFPV4MaskRejectsIPv4MappedIPv6AndPreservesEngineOnCloseError(t *testing
 		wfpKS.mu.Lock()
 		wfpKS.active = false
 		wfpKS.engine = 0
+		wfpKS.retired = 0
 		wfpKS.mu.Unlock()
 		activeWFPBackend = origBackend
 		checkAdminPrivileges = origAdmin
@@ -700,9 +701,22 @@ func TestWFPV4MaskRejectsIPv4MappedIPv6AndPreservesEngineOnCloseError(t *testing
 	if !isWFPKillSwitchActive() {
 		t.Fatal("WFP engine handle must remain preserved when EngineClose fails")
 	}
+	old := wfpKS.engine
+	switchMode := func() error {
+		return enableWFPProtection(wfpModeSystemProxyGuard, nil, `C:\mock\sing-box.exe`, `C:\mock\SanTian-Singbox.exe`)
+	}
+	if err := switchMode(); err == nil || wfpKS.retired != old || currentWFPProtectionMode() != wfpModeSystemProxyGuard {
+		t.Fatal("切换时旧会话关闭失败，应保留新防护并记录旧句柄")
+	}
+	if err := switchMode(); err == nil || mock.openCalls != 2 {
+		t.Fatal("旧会话仍未释放时不能重复创建新会话")
+	}
 
 	// Second disable succeeds once EngineClose recovers.
 	mock.closeErr = nil
+	if err := switchMode(); err != nil || wfpKS.retired != 0 || mock.openCalls != 2 {
+		t.Fatal("同模式同步也应重试释放旧会话并复用当前防护")
+	}
 	if err := disableWFPKillSwitch(nil); err != nil {
 		t.Fatalf("retry disableWFPKillSwitch failed: %v", err)
 	}

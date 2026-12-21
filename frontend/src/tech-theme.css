@@ -1313,21 +1313,18 @@ body[data-theme="dark"] .badge.degraded {
   color: #fbbf24 !important;
 }
 
-.badge.fault,
-.badge.circuit-breaker {
+.badge.fault {
   background: rgba(239, 68, 68, 0.14) !important;
   border-color: rgba(239, 68, 68, 0.42) !important;
   color: #b91c1c !important;
 }
 
-.badge.fault::before,
-.badge.circuit-breaker::before {
+.badge.fault::before {
   background: #ef4444 !important;
   box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22) !important;
 }
 
-body[data-theme="dark"] .badge.fault,
-body[data-theme="dark"] .badge.circuit-breaker {
+body[data-theme="dark"] .badge.fault {
   background: rgba(239, 68, 68, 0.18) !important;
   border-color: rgba(248, 113, 113, 0.45) !important;
   color: #fca5a5 !important;

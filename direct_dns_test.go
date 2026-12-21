@@ -583,6 +583,13 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			t.Fatalf("运行中的 DNS 可达时不应 resolve/重启，实际 resolve=%d restart=%d", resolveCount, restartCount)
 		}
 
+		// 第三轮周期检查与唤醒重叠，不应重复查询。
+		checker.SetForceReselect()
+		checker.CheckHealth()
+		if probeCount != 2 || resolveCount != 0 || restartCount != 0 {
+			t.Fatalf("周期和唤醒重叠时应只增加一次检查，实际 probe=%d resolve=%d restart=%d", probeCount, resolveCount, restartCount)
+		}
+
 		// 再次唤醒：运行中的 DNS 不可达 → resolve 并重启
 		reachable = false
 		checker.SetForceReselect()

@@ -630,6 +630,7 @@ export namespace main {
 	    configMode: ConfigMode;
 	    tunActive: boolean;
 	    tunStatus: string;
+	    leakLockActive: boolean;
 	    circuitBreakerActive: boolean;
 	    circuitBreakerReason?: string;
 	    networkHealthStatus?: string;
@@ -668,6 +669,7 @@ export namespace main {
 	        this.configMode = this.convertValues(source["configMode"], ConfigMode);
 	        this.tunActive = source["tunActive"];
 	        this.tunStatus = source["tunStatus"];
+	        this.leakLockActive = source["leakLockActive"];
 	        this.circuitBreakerActive = source["circuitBreakerActive"];
 	        this.circuitBreakerReason = source["circuitBreakerReason"];
 	        this.networkHealthStatus = source["networkHealthStatus"];

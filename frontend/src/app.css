@@ -1727,13 +1727,6 @@ body.node-batch-mode .export-group-btn {
   background: #e8f8f1;
 }
 
-.badge.circuit-breaker {
-  color: #b45309;
-  border-color: #fde68a;
-  background: #fef3c7;
-  font-weight: 600;
-}
-
 .badge.working {
   color: #1d4ed8;
   border-color: #b9d2ff;
@@ -4430,13 +4423,6 @@ body[data-theme="dark"] .badge.running {
   color: #86efac;
   border-color: #14532d;
   background: #0f2f25;
-}
-
-body[data-theme="dark"] .badge.circuit-breaker {
-  color: #fbbf24;
-  border-color: #78350f;
-  background: #451a03;
-  font-weight: 600;
 }
 
 body[data-theme="dark"] .badge.working,

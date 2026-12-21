@@ -123,6 +123,7 @@ type RuntimeState struct {
 	ConfigMode          ConfigMode   `json:"configMode"`
 	TunActive            bool         `json:"tunActive"`
 	TunStatus            string       `json:"tunStatus"`
+	LeakLockActive       bool         `json:"leakLockActive"`
 	CircuitBreakerActive bool         `json:"circuitBreakerActive"`
 	CircuitBreakerReason string       `json:"circuitBreakerReason,omitempty"`
 	NetworkHealthStatus  string       `json:"networkHealthStatus,omitempty"`

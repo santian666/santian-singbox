@@ -126,6 +126,9 @@ func TestTunFallbackScope(t *testing.T) {
 	for _, tc := range []struct{ tun, legacy bool }{{true, false}, {true, true}, {false, false}} {
 		plan := defaultAutoDNSPlan()
 		plan.legacyDNS = tc.legacy
+		if (plan.dialResolver()["timeout"] == "2500ms") == tc.legacy {
+			t.Fatalf("拨号解析超时与内核兼容标记不符：%+v", tc)
+		}
 		dns := buildDNSConfig(Settings{Tun: tc.tun, Mode: "global"}, "proxy", plan, true, nil)
 		enabled := tc.tun && !tc.legacy
 		servers := dns["servers"].([]map[string]interface{})
@@ -193,10 +196,13 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 		}()
 		return conn.LocalAddr().(*net.UDPAddr).Port
 	}
-	settings := Settings{Tun: true, Mode: "rule", RuleSource: ruleSourceLoyalsoldier, DirectDomains: "private.cn"}
-	dns := buildDNSConfig(settings, "proxy", defaultAutoDNSPlan(), true, nil)
+	settings := Settings{Tun: true, Mode: "rule", RuleSource: ruleSourceLoyalsoldier, DirectDomains: "private.cn", ProxyMap: true, ProxyMapStartPort: 52001}
+	dns := buildDNSConfig(settings, "proxy", defaultAutoDNSPlan(), true, testConfigState("rule").Nodes)
+	if dns["rules"].([]map[string]any)[0]["remove_client_subnet"] != true {
+		t.Fatal("所有入口在选择上游前必须移除客户端子网")
+	}
 	for _, server := range dns["servers"].([]map[string]interface{}) {
-		if tag := server["tag"]; tag == "direct-dns" || tag == "direct-backup" || tag == "remote" {
+		if tag := server["tag"]; tag == "direct-dns" || tag == "direct-backup" || tag == "remote" || tag == proxyMapDNSTag(0) {
 			delete(server, "detour")
 			server["type"] = "udp"
 			server["server"], server["server_port"] = "127.0.0.1", serve(tag == "direct-backup")
@@ -207,17 +213,23 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 		sets = append(sets, map[string]any{"type": "inline", "tag": tag, "rules": []any{map[string]any{"domain_suffix": suffix}}})
 	}
 	in := listen()
+	mapped := listen()
+	mapAddress := mapped.LocalAddr().String()
 	address := in.LocalAddr().String()
 	config := map[string]any{
 		"dns": dns, "experimental": map[string]any{"clash_api": map[string]any{"default_mode": "rule"}},
-		"inbounds": []any{map[string]any{"type": "direct", "tag": "tun-in", "network": "udp", "listen": "127.0.0.1", "listen_port": in.LocalAddr().(*net.UDPAddr).Port}},
-		"route":    map[string]any{"default_domain_resolver": "direct-dns", "rule_set": sets, "rules": []any{map[string]any{"action": "hijack-dns"}}},
+		"inbounds": []any{
+			map[string]any{"type": "direct", "tag": "tun-in", "network": "udp", "listen": "127.0.0.1", "listen_port": in.LocalAddr().(*net.UDPAddr).Port},
+			map[string]any{"type": "direct", "tag": proxyMapInboundTag(0), "network": "udp", "listen": "127.0.0.1", "listen_port": mapped.LocalAddr().(*net.UDPAddr).Port},
+		},
+		"route": map[string]any{"default_domain_resolver": "direct-dns", "rule_set": sets, "rules": []any{map[string]any{"action": "hijack-dns"}}},
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	in.Close()
+	mapped.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 13*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, core, "run", "-c", "stdin")
@@ -250,6 +262,17 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	var dnsErr *net.DNSError
+	mapResolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp4", mapAddress)
+	}}
+	if ips, err := mapResolver.LookupIP(ctx, "ip4", "public.example."); err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" {
+		t.Fatalf("映射入口应保留独立公网解析：%v %v", ips, err)
+	}
+	for _, host := range []string{"printer.", "nas.lan.", "1.1.168.192.in-addr.arpa.", "1.0.18.198.in-addr.arpa."} {
+		if _, err := mapResolver.LookupIP(ctx, "ip4", host); !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+			t.Fatalf("映射入口不应将 %s 转交公网解析：%v", host, err)
+		}
+	}
 	if _, err := resolver.LookupIP(ctx, "ip4", "missing.cn."); !errors.As(err, &dnsErr) || !dnsErr.IsNotFound || backups.Load() != 0 {
 		t.Fatalf("正常响应和 NXDOMAIN 不应查询备用 DNS：%v，备用次数 %d", err, backups.Load())
 	}

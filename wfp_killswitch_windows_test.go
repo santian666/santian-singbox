@@ -302,6 +302,8 @@ func resetWFPTestState(t *testing.T, backend wfpBackend, isAdmin bool) {
 	wfpKS.active = false
 	wfpKS.mode = wfpModeOff
 	wfpKS.engine = 0
+	wfpKS.retired = 0
+	wfpKS.browsers = nil
 	wfpKS.sublayerKey = windows.GUID{}
 	wfpKS.corePath = ""
 	wfpKS.appPath = ""
@@ -316,6 +318,8 @@ func resetWFPTestState(t *testing.T, backend wfpBackend, isAdmin bool) {
 		wfpKS.active = false
 		wfpKS.mode = wfpModeOff
 		wfpKS.engine = 0
+		wfpKS.retired = 0
+		wfpKS.browsers = nil
 		wfpKS.sublayerKey = windows.GUID{}
 		wfpKS.corePath = ""
 		wfpKS.appPath = ""
@@ -513,6 +517,10 @@ func TestWFPAppIntegrationAndNetshFallback(t *testing.T) {
 	killSwitchMu.Lock()
 	killSwitchActive = false
 	killSwitchMu.Unlock()
+	full := Settings{Tun: true, CircuitBreaker: true}
+	if app.prepareProxyProtection(full) == nil || isFullLeakLockActive(full) {
+		t.Fatal("防护未就绪时不能启动 TUN 或宣称已锁定")
+	}
 
 	var recordedNetsh []string
 	runFirewallCommand = func(name string, args ...string) (string, error) {
@@ -550,6 +558,15 @@ func TestWFPAppIntegrationAndNetshFallback(t *testing.T) {
 }
 
 func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", dir)
+	chrome := filepath.Join(dir, `Google\Chrome\Application\chrome.exe`)
+	if err := os.MkdirAll(filepath.Dir(chrome), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chrome, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	fake := &fakeWFPBackend{}
 	resetWFPTestState(t, fake, true)
 
@@ -567,9 +584,16 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 	if currentWFPProtectionMode() != wfpModeSystemProxyGuard {
 		t.Fatalf("expected mode wfpModeSystemProxyGuard, got %v", currentWFPProtectionMode())
 	}
-	var sysDNS53, sysDoT853, sysQUIC443, sysSTUN int
+	var sysDNS53, sysDoT853, sysQUIC443, sysSTUN, browserUDP int
 	var sysCatchAll, sysTunPermit bool
 	for _, flt := range fake.filters {
+		if flt.name == "SanTian WFP Block Browser UDP" {
+			if flt.action != wfpActionBlock || len(flt.conds) != 2 || flt.conds[0].fieldKey != wfpConditionALEAppID ||
+				flt.conds[1].fieldKey != wfpConditionIPProtocol || flt.conds[1].conditionValue.value != uintptr(wfpIPProtoUDP) || flt.weightVal >= wfpWeightAllowPriority {
+				t.Fatal("浏览器过滤必须限定程序和 UDP，并保留回环通道")
+			}
+			browserUDP++
+		}
 		if strings.HasPrefix(flt.name, "SanTian WFP Block Non-TUN DNS ") {
 			sysDNS53++
 		}
@@ -592,7 +616,14 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 	if sysDNS53 != 0 || sysCatchAll || sysTunPermit {
 		t.Fatalf("SystemProxy WFP must NOT block system port 53 or catch-all: dns53=%d catchAll=%v tunPermit=%v", sysDNS53, sysCatchAll, sysTunPermit)
 	}
-	if sysDoT853 != 4 || sysQUIC443 != 2 || sysSTUN != len(wfpWebRTCSTUNPorts)*4 {
+	if !stringSliceContainsFold(wfpKS.browsers, chrome) || browserUDP != len(wfpKS.browsers)*2 || fake.freeCalls != fake.allocatedBlobs {
+		t.Fatal("浏览器路径缺少双栈防护或标识未释放")
+	}
+	app.protectAfterCoreFailure(Settings{SystemProxy: true})
+	if currentWFPProtectionMode() != wfpModeSystemProxyGuard || fake.closeCalls != 0 {
+		t.Fatal("系统代理异常退出不得撤销浏览器防护")
+	}
+	if sysDoT853 != 4 || sysQUIC443 != 2 || sysSTUN != len(webRTCSTUNBlockPorts)*4 {
 		t.Fatalf("SystemProxy WFP missing leak blocks: dot853=%d quic443=%d stun=%d", sysDoT853, sysQUIC443, sysSTUN)
 	}
 
@@ -629,7 +660,7 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 			tunGuardPermitV6 = true
 		}
 	}
-	if tunGuardDNS53 != 4 || tunGuardDoT853 != 4 || tunGuardSTUN != len(wfpWebRTCSTUNPorts)*4 || !tunGuardPermitV4 || !tunGuardPermitV6 {
+	if tunGuardDNS53 != 4 || tunGuardDoT853 != 4 || tunGuardSTUN != len(webRTCSTUNBlockPorts)*4 || !tunGuardPermitV4 || !tunGuardPermitV6 {
 		t.Fatalf("TUN LeakGuard missing required rules: dns53=%d dot853=%d stun=%d tunV4=%v tunV6=%v", tunGuardDNS53, tunGuardDoT853, tunGuardSTUN, tunGuardPermitV4, tunGuardPermitV6)
 	}
 	if tunGuardCatchAll {

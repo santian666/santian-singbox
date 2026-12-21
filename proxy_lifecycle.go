@@ -269,8 +269,7 @@ func (a *App) recoverMissingTun(ctx context.Context, pid int, latest PersistStat
 		a.setNetworkHealth("core_down", "TUN 自动恢复失败", err.Error(), true)
 		return true
 	}
-	a.syncAlwaysOnWFPKillSwitch(state.Settings)
-	_ = disableKillSwitch(a.root, a.logger)
+	a.syncRunningProtection(state.Settings)
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
 	a.checkSelectedExit(state)
 	return true
@@ -315,7 +314,6 @@ func (a *App) checkSelectedExit(state PersistState) {
 	a.lastTunConnectivityCheck = time.Time{}
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
-	a.setCircuitBreakerActive(false, "")
 	if !state.Settings.SystemProxy && !effectiveTun(state.Settings) && state.Settings.ProxyMap && !state.Settings.ProxyMapDetour {
 		a.clearExitInfo()
 		a.clearNetworkHealth()

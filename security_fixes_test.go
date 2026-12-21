@@ -6,32 +6,29 @@ import (
 )
 
 func TestSTUNPortsBlockedInTunStabilityRules(t *testing.T) {
-	rules := buildTunStabilityRouteRules()
-	var stunBlocked bool
-	expectedPorts := []int{3478, 3479, 5349, 19302, 19305}
+	rules := buildRouteRules(Settings{Tun: true}, nil, false)
+	ports := make(map[int]int)
+	protocol := 0
 	for _, rule := range rules {
-		if (rule["action"] == "reject" || rule["outbound"] == "block") && rule["network"] == "udp" {
-			ports, ok := rule["port"].([]int)
-			if !ok {
-				continue
-			}
-			matched := 0
-			for _, ep := range expectedPorts {
-				for _, p := range ports {
-					if p == ep {
-						matched++
-						break
-					}
-				}
-			}
-			if matched == len(expectedPorts) {
-				stunBlocked = true
-				break
-			}
+		if rule["action"] != "reject" || !stringSliceContains(configStringValues(rule["inbound"]), "tun-in") ||
+			rule["ip_cidr"] != nil || (rule["network"] != nil && rule["network"] != "udp") {
+			continue
+		}
+		if rule["protocol"] == "stun" {
+			protocol++
+		}
+		blocked, _ := rule["port"].([]int)
+		for _, port := range blocked {
+			ports[port]++
 		}
 	}
-	if !stunBlocked {
-		t.Fatalf("TUN 稳定性规则必须拦截 WebRTC STUN/TURN UDP 端口 %v，防止指纹浏览器 IP 泄漏", expectedPorts)
+	if protocol != 1 {
+		t.Errorf("TUN 的 STUN 协议拦截应恰好一条，实际 %d", protocol)
+	}
+	for _, p := range []int{3478, 3479, 5349, 19302, 19305, 853, 443} {
+		if ports[p] != 1 {
+			t.Errorf("TUN 的 UDP %d 拦截应恰好一条，实际 %d", p, ports[p])
+		}
 	}
 }
 

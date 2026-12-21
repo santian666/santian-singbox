@@ -3337,15 +3337,6 @@ func stringIntSliceContains(items []int, value int) bool {
 	return false
 }
 
-func stringSliceContainsFold(items []string, value string) bool {
-	for _, item := range items {
-		if strings.EqualFold(item, value) {
-			return true
-		}
-	}
-	return false
-}
-
 func testConfigState(mode string) PersistState {
 	return PersistState{
 		SelectedID: "n1",

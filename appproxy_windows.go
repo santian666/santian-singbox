@@ -9,6 +9,10 @@ import (
 )
 
 func listProcesses() ([]processInfo, error) {
+	return listProcessesMatching(nil)
+}
+
+func listProcessesMatching(names []string) ([]processInfo, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, err
@@ -22,15 +26,15 @@ func listProcesses() ([]processInfo, error) {
 	}
 	items := make([]processInfo, 0, 256)
 	for {
-		pid := int(entry.ProcessID)
-		path := processImagePath(uint32(pid))
 		name := windows.UTF16ToString(entry.ExeFile[:])
-		items = append(items, processInfo{
-			PID:       pid,
-			ParentPID: int(entry.ParentProcessID),
-			Name:      name,
-			Path:      path,
-		})
+		if len(names) == 0 || stringSliceContainsFold(names, name) {
+			items = append(items, processInfo{
+				PID:       int(entry.ProcessID),
+				ParentPID: int(entry.ParentProcessID),
+				Name:      name,
+				Path:      processImagePath(entry.ProcessID),
+			})
+		}
 		if err := windows.Process32Next(snapshot, &entry); err != nil {
 			break
 		}

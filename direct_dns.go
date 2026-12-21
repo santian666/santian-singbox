@@ -509,12 +509,6 @@ func (c *directDNSHealthChecker) HasForceReselect() bool {
 	return c.forceReselect
 }
 
-func (c *directDNSHealthChecker) LastFingerprint() networkFingerprint {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.lastFingerprint
-}
-
 func (c *directDNSHealthChecker) lastRestartTime() time.Time {
 	if c.getLastRestart != nil {
 		return c.getLastRestart()
@@ -566,7 +560,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	var epoch uint64
 	var pid int
 	var selected, domain string
-	var outage, tunDNSOutage, hasRequestLevelDNSFallback bool
+	var outage, tunDNSOutage bool
 	if a := c.app; a != nil {
 		epoch = a.operationEpoch.Load()
 		pid = a.manager.CurrentPID()
@@ -576,13 +570,6 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		}
 		outage = a.recentOutage()
 		tunDNSOutage = a.recentTunDNSOutage()
-		if a.store != nil {
-			s, _ := a.store.settingsAndNodeName()
-			normalizeSettings(&s)
-			a.manager.stateMu.RLock()
-			hasRequestLevelDNSFallback = effectiveTun(s) && s.Mode == "rule" && a.manager.runningDNSFallback
-			a.manager.stateMu.RUnlock()
-		}
 	}
 	probe := c.probeDNS
 	if domain != "" && c.probeHost != nil {
@@ -604,7 +591,6 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		currentFP = c.getFingerprint()
 	}
 
-	shouldReselect := false
 	needStabilizeSleep := false
 	var oldFP networkFingerprint
 
@@ -614,13 +600,9 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	} else if currentFP != c.lastFingerprint {
 		oldFP = c.lastFingerprint
 		c.lastFingerprint = currentFP
-		shouldReselect = true
 		needStabilizeSleep = true
 	}
-
-	if force || tunDNSOutage {
-		shouldReselect = true
-	}
+	shouldReselect := needStabilizeSleep || force || tunDNSOutage
 
 	// 网络变化或系统唤醒时解除“频繁切换暂停”，并清空重启记录。
 	if (needStabilizeSleep || force) && c.autoSwitchPaused {
@@ -640,6 +622,9 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	}
 	c.mu.Unlock()
 
+	if paused || (!runPeriodicProbe && !shouldReselect) {
+		return false
+	}
 	if needStabilizeSleep {
 		if c.logInfo != nil {
 			c.logInfo("检测到网络变化：%d/%s → %d/%s", oldFP.IfIndex, oldFP.LocalIP, currentFP.IfIndex, currentFP.LocalIP)
@@ -654,53 +639,51 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		running = c.runningDNS()
 	}
 
-	periodicProbeRan := false
-	periodicProbeOK := false
-	periodicThresholdReached := false
-	if runPeriodicProbe && !paused && running != "" && probe != nil {
-		periodicProbeRan = true
-		_, periodicProbeOK = probe(running)
-		c.mu.Lock()
-		if periodicProbeOK {
-			c.directDNSFailCount = 0
-		} else {
-			c.directDNSFailCount++
-			if c.directDNSFailCount >= directDNSFailThreshold {
-				periodicThresholdReached = true
-				c.directDNSFailCount = 0
-				shouldReselect = true
-			} else if outage || tunDNSOutage {
-				c.directDNSFailCount = 0
-				shouldReselect = true
-			}
-		}
-		c.mu.Unlock()
-	}
-
-	if !shouldReselect || paused {
-		return false
-	}
-
-	// 重新选择
+	// 唤醒、网络变化与周期检查可能同时触发，同一轮只初筛一次。
 	runningReachable := false
-	if periodicProbeRan && !periodicProbeOK {
-		runningReachable = false
-	} else if running != "" && probe != nil {
+	if running != "" && probe != nil {
 		_, runningReachable = probe(running)
 	}
-
-	// 当前直连 DNS 仍然可用：直接保持，不重新测速、不重启。
+	periodicThresholdReached := false
 	if runningReachable {
-		c.logNoRestartThrottled("当前直连 DNS 仍可用，暂不切换", now)
 		c.mu.Lock()
 		c.directDNSFailCount = 0
 		c.mu.Unlock()
+		if shouldReselect {
+			c.logNoRestartThrottled("当前直连 DNS 仍可用，暂不切换", now)
+		}
+		return false
+	}
+	if runPeriodicProbe && running != "" && probe != nil {
+		c.mu.Lock()
+		c.directDNSFailCount++
+		periodicThresholdReached = c.directDNSFailCount >= directDNSFailThreshold
+		if periodicThresholdReached || outage || tunDNSOutage {
+			c.directDNSFailCount = 0
+			shouldReselect = true
+		}
+		c.mu.Unlock()
+	}
+	if !shouldReselect {
 		return false
 	}
 
-	// 若已启用 TUN 规则模式的请求级备用 DNS（direct-backup），且当前代理出网与 TUN DNS 探测均正常、物理网络未变化，
-	// 则优先依赖无损的请求级 DNS 回退，绝不因周期性单点探测波动主动重启内核打断正在使用的正常代理连接。
-	confirmedDNSOutage := needStabilizeSleep || tunDNSOutage || (force && (!hasRequestLevelDNSFallback || outage)) || (periodicThresholdReached && (!hasRequestLevelDNSFallback || outage))
+	// 初筛期间可能已经恢复。请求级备用解析有效时，不因单点波动重启内核。
+	if a := c.app; a != nil {
+		outage = outage && a.recentOutage()
+		tunDNSOutage = tunDNSOutage && a.recentTunDNSOutage()
+		if !needStabilizeSleep && !outage && !tunDNSOutage {
+			s, _ := a.store.settingsAndNodeName()
+			normalizeSettings(&s)
+			a.manager.stateMu.RLock()
+			fallback := effectiveTun(s) && s.Mode == "rule" && a.manager.runningDNSFallback
+			a.manager.stateMu.RUnlock()
+			if fallback {
+				return false
+			}
+		}
+	}
+	confirmedDNSOutage := needStabilizeSleep || tunDNSOutage || force || periodicThresholdReached
 	rearmForceIfDeferred := func() {
 		if !force && !needStabilizeSleep {
 			return
@@ -750,9 +733,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	action := decideDirectDNSAction(running, runningReachable, resolved, resolvedSource)
 	if action == directDNSKeep {
 		reason := "直连 DNS 保持不变"
-		if runningReachable {
-			reason = "当前直连 DNS 仍可用，暂不切换"
-		} else if resolvedSource == "default" {
+		if resolvedSource == "default" {
 			reason = "网络可能未连通，暂不切换"
 		} else if resolved == running {
 			reason = "新解析直连 DNS 与当前运行一致，暂不切换"
@@ -765,10 +746,16 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	}
 
 	// 需要重启时：遵守现有的 lastHealthRestart 20 秒间隔限制
-	lastRestart := c.lastRestartTime()
-	if !lastRestart.IsZero() && now.Sub(lastRestart) < 20*time.Second {
+	coolingDown := func() bool {
+		last := c.lastRestartTime()
+		if last.IsZero() || now.Sub(last) >= 20*time.Second {
+			return false
+		}
 		rearmForceIfDeferred()
 		c.logNoRestartThrottled("距离上次自动恢复过近，暂不切换", now)
+		return true
+	}
+	if coolingDown() {
 		return false
 	}
 
@@ -836,10 +823,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		}
 	}
 
-	lastRestart = c.lastRestartTime()
-	if !lastRestart.IsZero() && now.Sub(lastRestart) < 20*time.Second {
-		rearmForceIfDeferred()
-		c.logNoRestartThrottled("距离上次自动恢复过近，暂不切换", now)
+	if coolingDown() {
 		return false
 	}
 

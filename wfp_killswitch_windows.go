@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -399,21 +401,45 @@ func (m wfpProtectionMode) label() string {
 	}
 }
 
-var wfpWebRTCSTUNPorts = []uint16{
-	3478, 3479, 3480, 3481,
-	5349,
-	19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
-}
-
 type wfpKillSwitchState struct {
 	mu          sync.Mutex
 	active      bool
 	mode        wfpProtectionMode
 	engine      uintptr
+	retired     uintptr
 	sublayerKey windows.GUID
 	corePath    string
 	appPath     string
 	filterCount int
+	browsers    []string
+	scannedAt   time.Time
+}
+
+// 预先覆盖常见安装位置，便携版和自定义目录在运行时补充。只在本次防护会话内保留路径。
+func wfpBrowserPaths(known []string) []string {
+	var paths []string
+	add := func(path string) {
+		if filepath.IsAbs(path) && !strings.HasPrefix(path, `\\`) && !stringSliceContainsFold(paths, path) && fileExists(path) {
+			paths = append(paths, path)
+		}
+	}
+	for _, path := range known {
+		add(path)
+	}
+	for _, base := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+		root := os.Getenv(base)
+		if root == "" {
+			continue
+		}
+		for _, rel := range []string{`Google\Chrome\Application\chrome.exe`, `Microsoft\Edge\Application\msedge.exe`, `Mozilla Firefox\firefox.exe`, `BraveSoftware\Brave-Browser\Application\brave.exe`, `Vivaldi\Application\vivaldi.exe`} {
+			add(filepath.Join(root, rel))
+		}
+	}
+	processes, _ := listProcessesMatching(webRTCBrowserNames)
+	for _, proc := range processes {
+		add(proc.Path)
+	}
+	return paths
 }
 
 var (
@@ -425,14 +451,15 @@ func wfpProtectionModeForSettings(settings Settings) wfpProtectionMode {
 	if runtime.GOOS != "windows" {
 		return wfpModeOff
 	}
-	normalizeSettings(&settings)
+	// 防火墙只关心入口互斥和熔断开关，无需反复解析域名、应用路径与端点。
+	enforceProxyEntryExclusivity(&settings)
 	if settings.Tun {
 		if settings.CircuitBreaker {
 			return wfpModeTunFull
 		}
 		return wfpModeTunLeakGuard
 	}
-	if settings.SystemProxy && !effectiveTun(settings) {
+	if settings.SystemProxy {
 		return wfpModeSystemProxyGuard
 	}
 	return wfpModeOff
@@ -515,6 +542,21 @@ func enableWFPKillSwitch(logger *Logger, corePath string, appPath string) error 
 	return enableWFPProtection(wfpModeTunFull, logger, corePath, appPath)
 }
 
+// 持锁调用。未释放的旧会话最多保留一个，避免模式切换反复叠加过滤器。
+func (s *wfpKillSwitchState) closeRetired(logger *Logger) error {
+	if s.retired == 0 {
+		return nil
+	}
+	if err := activeWFPBackend.EngineClose(s.retired); err != nil {
+		if logger != nil {
+			logger.Warn("旧 WFP 防护未释放，下次同步重试：%v", err)
+		}
+		return err
+	}
+	s.retired = 0
+	return nil
+}
+
 func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string, appPath string) error {
 	if runtime.GOOS != "windows" {
 		return nil
@@ -543,16 +585,24 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	wfpKS.mu.Lock()
 	defer wfpKS.mu.Unlock()
 
-	if wfpKS.active && wfpKS.engine != 0 &&
-		wfpKS.mode == mode &&
-		strings.EqualFold(wfpKS.corePath, resolvedCore) &&
-		strings.EqualFold(wfpKS.appPath, resolvedApp) {
-		return nil
-	}
-
 	backend := activeWFPBackend
 	if backend == nil {
 		return errors.New("WFP 后端未初始化")
+	}
+	if err := wfpKS.closeRetired(logger); err != nil {
+		return err
+	}
+	sameSession := wfpKS.active && wfpKS.engine != 0 &&
+		wfpKS.mode == mode &&
+		strings.EqualFold(wfpKS.corePath, resolvedCore) &&
+		strings.EqualFold(wfpKS.appPath, resolvedApp)
+	if sameSession && time.Since(wfpKS.scannedAt) < 15*time.Second {
+		return nil
+	}
+	browsers := wfpBrowserPaths(wfpKS.browsers)
+	if sameSession && slices.Equal(browsers, wfpKS.browsers) {
+		wfpKS.scannedAt = time.Now()
+		return nil
 	}
 
 	coreBlob, err := backend.GetAppIDFromFileName(resolvedCore)
@@ -602,7 +652,8 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	defer func() {
 		if !committed {
 			_ = backend.TransactionAbort(engine)
-			_ = backend.EngineClose(engine)
+			wfpKS.retired = engine
+			_ = wfpKS.closeRetired(logger)
 		}
 	}()
 
@@ -632,7 +683,7 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	runtime.KeepAlive(subName)
 	runtime.KeepAlive(subDesc)
 
-	filterCount, err := installWFPProtectionFilters(backend, engine, sublayerKey, coreBlob, appBlob, mode)
+	filterCount, err := installWFPProtectionFilters(backend, engine, sublayerKey, coreBlob, appBlob, mode, browsers)
 	if err != nil {
 		return err
 	}
@@ -651,12 +702,17 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	wfpKS.corePath = resolvedCore
 	wfpKS.appPath = resolvedApp
 	wfpKS.filterCount = filterCount
+	wfpKS.browsers = browsers
+	wfpKS.scannedAt = time.Now()
 	if oldEngine != 0 && oldEngine != engine {
-		_ = backend.EngineClose(oldEngine)
+		wfpKS.retired = oldEngine
+		if err := wfpKS.closeRetired(logger); err != nil {
+			return fmt.Errorf("新防护已生效，旧防护待释放：%w", err)
+		}
 	}
 
 	if logger != nil {
-		logger.Info("【WFP 内核防泄露】已启用 %s（%d 条内核规则，纯内存运行：0ms 零泄漏拦截 + 断电/重启自动释放不锁网）", mode.label(), filterCount)
+		logger.Info("【WFP 内核防泄露】已启用 %s（%d 条动态规则，%d 个浏览器路径）", mode.label(), filterCount, len(browsers))
 	}
 	return nil
 }
@@ -668,6 +724,7 @@ func installWFPProtectionFilters(
 	coreBlob *wfpByteBlob,
 	appBlob *wfpByteBlob,
 	mode wfpProtectionMode,
+	browsers []string,
 ) (int, error) {
 	count := 0
 	addFilter := func(name string, layer windows.GUID, weight uint8, actionType uint32, conds []wfpFilterCondition0, keepAlive ...any) error {
@@ -867,12 +924,35 @@ func installWFPProtectionFilters(
 	if err := addProtoPortBlock("SanTian WFP Block Direct QUIC", "UDP", wfpIPProtoUDP, 443); err != nil {
 		return count, err
 	}
-	for _, stunPort := range wfpWebRTCSTUNPorts {
+	for _, port := range webRTCSTUNBlockPorts {
+		stunPort := uint16(port)
 		prefix := fmt.Sprintf("SanTian WFP Block WebRTC STUN %d", stunPort)
 		if err := addProtoPortBlock(prefix, "UDP", wfpIPProtoUDP, stunPort); err != nil {
 			return count, err
 		}
 		if err := addProtoPortBlock(prefix, "TCP", wfpIPProtoTCP, stunPort); err != nil {
+			return count, err
+		}
+	}
+
+	// 仅对已识别浏览器限制物理出口；回环、TUN 的放行权重更高，系统 DNS 服务不受此规则影响。
+	for _, path := range browsers {
+		blob, err := backend.GetAppIDFromFileName(path)
+		if err != nil {
+			return count, fmt.Errorf("获取浏览器 %s 的防护标识失败：%w", filepath.Base(path), err)
+		}
+		conds := []wfpFilterCondition0{
+			{fieldKey: wfpConditionALEAppID, matchType: wfpMatchEqual, conditionValue: wfpConditionValue0{typ: wfpDataTypeByteBlob, value: uintptr(unsafe.Pointer(blob))}},
+			{fieldKey: wfpConditionIPProtocol, matchType: wfpMatchEqual, conditionValue: wfpConditionValue0{typ: wfpDataTypeUint8, value: uintptr(wfpIPProtoUDP)}},
+		}
+		for _, layer := range []windows.GUID{wfpLayerALEAuthConnectV4, wfpLayerALEAuthConnectV6} {
+			err = addFilter("SanTian WFP Block Browser UDP", layer, wfpWeightBlockDNSLeak, wfpActionBlock, conds, blob)
+			if err != nil {
+				break
+			}
+		}
+		backend.FreeMemory(&blob)
+		if err != nil {
 			return count, err
 		}
 	}
@@ -982,13 +1062,17 @@ func disableWFPKillSwitch(logger *Logger) error {
 	wfpKS.mu.Lock()
 	defer wfpKS.mu.Unlock()
 
-	if !wfpKS.active && wfpKS.engine == 0 {
+	if !wfpKS.active && wfpKS.engine == 0 && wfpKS.retired == 0 {
 		return nil
 	}
 
 	backend := activeWFPBackend
+	if backend == nil {
+		return errors.New("WFP 后端未初始化")
+	}
+	retiredErr := wfpKS.closeRetired(logger)
 	engine := wfpKS.engine
-	if backend != nil && engine != 0 {
+	if engine != 0 {
 		if err := backend.EngineClose(engine); err != nil {
 			if logger != nil {
 				logger.Error("释放 WFP 动态防泄露会话失败: %v", err)
@@ -1003,6 +1087,11 @@ func disableWFPKillSwitch(logger *Logger) error {
 	wfpKS.corePath = ""
 	wfpKS.appPath = ""
 	wfpKS.filterCount = 0
+	wfpKS.browsers = nil
+	wfpKS.scannedAt = time.Time{}
+	if retiredErr != nil {
+		return retiredErr
+	}
 	if logger != nil {
 		logger.Info("【WFP 内核防泄露】已释放动态内存防护会话，系统网络恢复正常直连。")
 	}

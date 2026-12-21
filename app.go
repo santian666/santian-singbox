@@ -51,6 +51,7 @@ type App struct {
 	selectionRequestSeq         uint64
 	operationEpoch              atomic.Uint64
 	dnsChecking                 atomic.Bool
+	wfpPermissionWarned         atomic.Bool
 	recoveryInProgress          atomic.Bool
 	coreUpdateMu                sync.Mutex
 	ruleUpdateMu                sync.Mutex
@@ -74,9 +75,6 @@ type App struct {
 	proxyProbeWindowLen             int
 	proxyProbeWindowIndex           int
 	lastAutoFailover                time.Time
-	circuitBreakerMu            sync.Mutex
-	circuitBreakerActive        bool
-	circuitBreakerText          string
 	netHealthMu                 sync.Mutex
 	netHealthStatus             string
 	netHealthTitle              string
@@ -212,7 +210,6 @@ func (a *App) startup(ctx context.Context) {
 	defer recoverPanic(a.logger, "启动初始化")
 	a.ctx = ctx
 	a.logger.SetListener(a.queueLogEvent)
-	a.startLogEventWatcher()
 	a.fitWindowToScreen()
 	a.cleanupDelayTempFiles()
 	if a.store != nil {
@@ -791,7 +788,8 @@ func (a *App) State() (result RuntimeState) {
 	var appLatestVersion string
 	var appUpdateAvailable bool
 	var appReleaseNotes string
-	if a.manager != nil && a.manager.Running() && a.appUpdater != nil {
+	running := a.manager != nil && a.manager.Running()
+	if running && a.appUpdater != nil {
 		if info, _ := a.appUpdater.LastInfo(); info != nil {
 			appLatestVersion = info.LatestVersion
 			appUpdateAvailable = info.Available
@@ -804,11 +802,11 @@ func (a *App) State() (result RuntimeState) {
 	}
 	exitIP, exitCountry, exitMismatch := a.currentExitInfo()
 	var disabledMapPorts []int
-	if a.manager != nil && a.manager.Running() {
+	if running {
 		disabledMapPorts = a.manager.DisabledProxyMapPorts()
 	}
 	return RuntimeState{
-		Running:               a.manager != nil && a.manager.Running(),
+		Running:               running,
 		StartupPending:        a.isStartupRestorePending(),
 		AppVersion:            AppVersion,
 		AppLatestVersion:      appLatestVersion,
@@ -829,8 +827,7 @@ func (a *App) State() (result RuntimeState) {
 		ConfigMode:            configMode,
 		TunActive:             tunActive,
 		TunStatus:             tunStatus,
-		CircuitBreakerActive:  a.isCircuitBreakerActive(),
-		CircuitBreakerReason:  a.circuitBreakerReason(),
+		LeakLockActive:        isFullLeakLockActive(state.Settings),
 		NetworkHealthStatus:   healthStatus,
 		NetworkHealthTitle:    healthTitle,
 		NetworkHealthMessage:  healthMessage,
@@ -1127,45 +1124,28 @@ func (a *App) emitTrafficSnapshot(traffic TrafficSnapshot) {
 }
 
 func (a *App) queueLogEvent(message LogMessage) {
-	if a == nil || a.ctx == nil {
+	if a == nil || a.ctx == nil || a.ctx.Err() != nil {
 		return
 	}
 	a.logEventMu.Lock()
+	// 只由每批第一条日志安排推送，空闲时不轮询。
+	if len(a.pendingLogEvents) == 0 {
+		time.AfterFunc(500*time.Millisecond, a.flushLogEvents)
+	}
 	a.pendingLogEvents = append(a.pendingLogEvents, message)
 	if len(a.pendingLogEvents) > 200 {
-		copy(a.pendingLogEvents, a.pendingLogEvents[len(a.pendingLogEvents)-200:])
-		a.pendingLogEvents = a.pendingLogEvents[:200]
+		a.pendingLogEvents = a.pendingLogEvents[len(a.pendingLogEvents)-200:]
 	}
 	a.logEventMu.Unlock()
-}
-
-func (a *App) startLogEventWatcher() {
-	ctx := a.ctx
-	safeGo(a.logger, "日志界面推送", func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				a.flushLogEvents()
-			case <-ctx.Done():
-				return
-			}
-		}
-	})
 }
 
 func (a *App) flushLogEvents() {
+	defer recoverPanic(a.logger, "日志界面推送")
 	a.logEventMu.Lock()
-	if len(a.pendingLogEvents) == 0 {
-		a.logEventMu.Unlock()
-		return
-	}
-	messages := append([]LogMessage(nil), a.pendingLogEvents...)
-	clear(a.pendingLogEvents)
-	a.pendingLogEvents = a.pendingLogEvents[:0]
+	messages := a.pendingLogEvents
+	a.pendingLogEvents = nil
 	a.logEventMu.Unlock()
-	if a.ctx != nil {
+	if a.ctx.Err() == nil && !a.isQuitting() {
 		wailsRuntime.EventsEmit(a.ctx, "logs-added", messages)
 	}
 }
@@ -1837,10 +1817,7 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 	rollback := func(stepDesc string, cause error) error {
 		restoreErr := a.manager.Restart(previous, effectiveTun(previous.Settings))
 		if restoreErr != nil {
-			a.enableTunKillSwitchIfConfigured(previous.Settings)
-			if !isFullLeakLockActive(previous.Settings) {
-				_ = disableWFPKillSwitch(a.logger)
-			}
+			a.protectAfterCoreFailure(previous.Settings)
 			msg := fmt.Sprintf("恢复原节点代理失败：%v。请点击「立即重启内核」或切换节点恢复。", restoreErr)
 			if isFullLeakLockActive(previous.Settings) {
 				msg = fmt.Sprintf("恢复原节点代理失败：%v。真实网络已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", restoreErr)
@@ -1853,8 +1830,7 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 			)
 			return fmt.Errorf("%w：%s：%v；恢复原节点代理失败：%w", errSelectionUnknown, stepDesc, cause, restoreErr)
 		}
-		a.syncAlwaysOnWFPKillSwitch(previous.Settings)
-		_ = disableKillSwitch(a.root, a.logger)
+		a.syncRunningProtection(previous.Settings)
 		return fmt.Errorf("%s，已恢复原节点代理：%w", stepDesc, cause)
 	}
 	if err := a.manager.Restart(next, effectiveTun(next.Settings)); err != nil {
@@ -1869,8 +1845,7 @@ func (a *App) reloadRuntimeForSelectedNode(previous PersistState, id string, sel
 	if err := commit(); err != nil {
 		return rollback("确认或保存所选节点失败", err)
 	}
-	a.syncAlwaysOnWFPKillSwitch(next.Settings)
-	_ = disableKillSwitch(a.root, a.logger)
+	a.syncRunningProtection(next.Settings)
 	return nil
 }
 
@@ -2870,7 +2845,15 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		}
 		if restartNeeded {
 			cleanupTun := shouldCleanupTunOnRunningRestart(current, settings)
-			if effectiveTun(settings) {
+			if settings.Tun && !current.Tun {
+				if err := a.prepareProxyProtection(settings); err != nil {
+					// 尚未重启内核，不打断原有代理连接。
+					a.syncRunningProtection(current)
+					restoreErr := a.store.UpdateSettings(current)
+					a.emitState()
+					return errors.Join(err, restoreErr)
+				}
+			} else if effectiveTun(settings) {
 				a.enableTunKillSwitchIfConfigured(settings)
 			} else if effectiveTun(current) {
 				a.enableTunKillSwitchIfConfigured(current)
@@ -2917,14 +2900,15 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 			}
 			a.logger.Info("运行中设置已保存并完成校验：模式=%s，系统代理=%v，已重启=%v", settings.Mode, settings.SystemProxy, restartNeeded)
 		}
-		a.syncAlwaysOnWFPKillSwitch(settings)
-		_ = disableKillSwitch(a.root, a.logger)
+		a.syncRunningProtection(settings)
 		if restartNeeded || current.Mode != settings.Mode || current.SystemProxy != settings.SystemProxy {
-			if !restartNeeded && current.Mode != settings.Mode && (effectiveTun(settings) || settings.FakeDNS) {
+			if !restartNeeded && current.Mode != settings.Mode {
 				if err := a.manager.FlushDNS(); err != nil {
 					a.logger.Error("模式切换后刷新内核 DNS 失败：%v", err)
 				}
-				flushWindowsDNSCache(a.logger)
+				if effectiveTun(settings) || settings.FakeDNS {
+					flushWindowsDNSCache(a.logger)
+				}
 			}
 			a.checkSelectedExit(state)
 		}
@@ -2946,11 +2930,7 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 		a.logger.Info("设置要求开启代理入口，开始启动 sing-box：模式=%s，系统代理=%v，TUN=%v，代理映射=%v", settings.Mode, settings.SystemProxy, settings.Tun, settings.ProxyMap)
 		handleOfflineStartFailure := func(cause error) error {
 			if shouldRunProxy(previousState.Settings) {
-				if !(settings.Tun && settings.CircuitBreaker) {
-					a.disableAllKillSwitches()
-				} else {
-					a.enableTunKillSwitchIfConfigured(settings)
-				}
+				a.protectAfterCoreFailure(settings)
 				a.emitState()
 				return cause
 			}
@@ -2968,13 +2948,14 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 			a.logger.Error("启动失败：%v", err)
 			return handleOfflineStartFailure(err)
 		}
-		a.syncAlwaysOnWFPKillSwitch(state.Settings)
+		if err := a.prepareProxyProtection(state.Settings); err != nil {
+			return handleOfflineStartFailure(err)
+		}
 		if err := a.manager.Start(state); err != nil {
 			a.logger.Error("启动失败：%v", err)
 			return handleOfflineStartFailure(err)
 		}
-		a.syncAlwaysOnWFPKillSwitch(state.Settings)
-		_ = disableKillSwitch(a.root, a.logger)
+		a.syncRunningProtection(state.Settings)
 		a.initTrafficBaseline(state.SelectedID, state.Nodes)
 		a.checkSelectedExit(state)
 		a.logger.Info("代理入口已开启，代理已自动启动")
@@ -3068,7 +3049,11 @@ func (a *App) restoreProxyState(previous PersistState) error {
 	if !stateHasSelectedNode(previous) {
 		return errors.New("切换前选择的节点不存在")
 	}
-	a.syncAlwaysOnWFPKillSwitch(previous.Settings)
+	if previous.Settings.Tun {
+		if err := a.prepareProxyProtection(previous.Settings); err != nil {
+			return err
+		}
+	}
 	var err error
 	if a.manager.Running() {
 		err = a.manager.Restart(previous, runtime.GOOS == "windows")
@@ -3079,10 +3064,7 @@ func (a *App) restoreProxyState(previous PersistState) error {
 		err = a.manager.Start(previous)
 	}
 	if err != nil {
-		a.enableTunKillSwitchIfConfigured(previous.Settings)
-		if !isFullLeakLockActive(previous.Settings) {
-			_ = disableWFPKillSwitch(a.logger)
-		}
+		a.protectAfterCoreFailure(previous.Settings)
 		msg := fmt.Sprintf("恢复切换前代理失败：%v。请检查节点或重启内核。", err)
 		if isFullLeakLockActive(previous.Settings) {
 			msg = fmt.Sprintf("恢复切换前代理失败：%v。真实网络已被锁定防漏，请检查节点或重启内核。", err)
@@ -3090,8 +3072,7 @@ func (a *App) restoreProxyState(previous PersistState) error {
 		a.setNetworkHealth("core_down", "代理回滚失败"+leakLockTitleSuffix(previous.Settings), msg, true)
 		return fmt.Errorf("恢复切换前代理失败：%w", err)
 	}
-	a.syncAlwaysOnWFPKillSwitch(previous.Settings)
-	_ = disableKillSwitch(a.root, a.logger)
+	a.syncRunningProtection(previous.Settings)
 	a.initTrafficBaseline(previous.SelectedID, previous.Nodes)
 	a.checkSelectedExit(previous)
 	if a.logger != nil {
@@ -3115,34 +3096,6 @@ func (a *App) recordTunStartFailureNoFallback(settings Settings, startErr error)
 	if a.logger != nil {
 		a.logger.Error("TUN 代理启动或出网异常，保持当前代理配置不自动回退直连，请切换可用节点：%v", startErr)
 	}
-}
-
-func (a *App) setCircuitBreakerActive(active bool, reason string) {
-	if a == nil {
-		return
-	}
-	a.circuitBreakerMu.Lock()
-	a.circuitBreakerActive = false
-	a.circuitBreakerText = ""
-	a.circuitBreakerMu.Unlock()
-}
-
-func (a *App) isCircuitBreakerActive() bool {
-	if a == nil {
-		return false
-	}
-	a.circuitBreakerMu.Lock()
-	defer a.circuitBreakerMu.Unlock()
-	return a.circuitBreakerActive
-}
-
-func (a *App) circuitBreakerReason() string {
-	if a == nil {
-		return ""
-	}
-	a.circuitBreakerMu.Lock()
-	defer a.circuitBreakerMu.Unlock()
-	return a.circuitBreakerText
 }
 
 func (a *App) resetProxyProbeHealthLocked() {
@@ -3169,9 +3122,7 @@ func (a *App) recentTunDNSOutage() bool {
 	return a.tunDNSOutageStreak >= 2
 }
 
-func (a *App) recordTunDNSOutcome(failed bool) bool {
-	a.healthMu.Lock()
-	defer a.healthMu.Unlock()
+func (a *App) recordTunDNSOutcomeLocked(failed bool) bool {
 	if failed {
 		a.tunDNSOutageStreak++
 	} else {
@@ -3184,13 +3135,7 @@ func (a *App) recordTunDNSOutcome(failed bool) bool {
 func (a *App) recordPartialProbe(path proxyPathResult) {
 	a.healthMu.Lock()
 	a.proxyOutageStreak = 0
-	shouldCheckDNS := false
-	if path.tunDNS != nil {
-		a.tunDNSOutageStreak++
-		shouldCheckDNS = a.tunDNSOutageStreak >= 2
-	} else {
-		a.tunDNSOutageStreak = 0
-	}
+	shouldCheckDNS := a.recordTunDNSOutcomeLocked(path.tunDNS != nil)
 	a.healthMu.Unlock()
 	a.setNetworkHealth("degraded", path.title(), path.err().Error(), false)
 	if shouldCheckDNS {
@@ -3247,7 +3192,6 @@ func (a *App) markTunConnectivityHealthy(settings Settings) {
 	}
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
-	a.setCircuitBreakerActive(false, "")
 }
 
 func stateHasSelectedNode(state PersistState) bool {
@@ -3774,13 +3718,13 @@ func (a *App) startLocked() error {
 		a.setNetworkHealth("core_down", "代理端口被占用"+leakLockTitleSuffix(state.Settings), msg, true)
 		return err
 	}
-	a.syncAlwaysOnWFPKillSwitch(state.Settings)
+	if err := a.prepareProxyProtection(state.Settings); err != nil {
+		a.setNetworkHealth("core_down", "TUN 防护未就绪", err.Error(), true)
+		return err
+	}
 	if err := a.manager.Start(state); err != nil {
 		a.logger.Error("启动失败：%v", err)
-		if !isFullLeakLockActive(state.Settings) {
-			_ = disableWFPKillSwitch(a.logger)
-		}
-		a.enableTunKillSwitchIfConfigured(state.Settings)
+		a.protectAfterCoreFailure(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
 		msg := fmt.Sprintf("sing-box 启动失败：%v。请切换节点或检查配置后重试。", err)
 		if isFullLeakLockActive(state.Settings) {
@@ -3789,8 +3733,7 @@ func (a *App) startLocked() error {
 		a.setNetworkHealth("core_down", "代理内核启动失败"+leakLockTitleSuffix(state.Settings), msg, true)
 		return err
 	}
-	a.syncAlwaysOnWFPKillSwitch(state.Settings)
-	_ = disableKillSwitch(a.root, a.logger)
+	a.syncRunningProtection(state.Settings)
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
 	a.checkSelectedExit(state)
 	a.emitState()
@@ -3931,11 +3874,7 @@ func (a *App) ensureProxyHealthAsync(reason string) {
 		return
 	}
 	a.healthMu.Lock()
-	if !a.startupReady {
-		a.healthMu.Unlock()
-		return
-	}
-	if a.healthChecking {
+	if !a.startupReady || a.healthChecking {
 		a.healthMu.Unlock()
 		return
 	}
@@ -3998,10 +3937,7 @@ func (a *App) ensureProxyHealth(reason string) {
 		normalizeSettings(&latest.Settings)
 		shouldAlert := !a.isQuitting() && shouldRunProxy(latest.Settings) && stateHasSelectedNode(latest) && !a.manager.Running()
 		if shouldAlert {
-			a.enableTunKillSwitchIfConfigured(latest.Settings)
-			if !isFullLeakLockActive(latest.Settings) {
-				_ = disableWFPKillSwitch(a.logger)
-			}
+			a.protectAfterCoreFailure(latest.Settings)
 			msg := fmt.Sprintf("%s：代理入口处于开启状态，但 sing-box 内核已停止。请点击「立即重启内核」或切换节点恢复。", reason)
 			if isFullLeakLockActive(latest.Settings) {
 				msg = fmt.Sprintf("%s：代理入口处于开启状态，但 sing-box 内核已停止。为防止真实网络暴露，已保持防漏锁定，请点击「立即重启内核」或切换节点恢复。", reason)
@@ -4121,6 +4057,14 @@ func (a *App) ensureProxyHealth(reason string) {
 		}
 	}
 
+	// 首次核验正在探测同一条链路，巡检只同步防护，不重复发请求或累计失败。
+	if a.initialPathProbeRunning() {
+		if a.lockProbeResult(ctx, pid, state.SelectedID) {
+			a.syncAlwaysOnWFPKillSwitch(state.Settings)
+			a.proxyOpMu.Unlock()
+		}
+		return
+	}
 	path := a.manager.probeProxyPath(ctx, state.Settings, 5*time.Second)
 	probeErr := path.err()
 	if (probeErr != nil || path.mixedFirstErr != nil) && a.probeCurrent(ctx, pid, state.SelectedID) {
@@ -4129,17 +4073,19 @@ func (a *App) ensureProxyHealth(reason string) {
 	if !a.lockProbeResult(ctx, pid, state.SelectedID) {
 		return
 	}
+	// 出网波动时也要同步新浏览器路径，不能只在所有探测通过时更新。
+	a.syncAlwaysOnWFPKillSwitch(state.Settings)
 	if probeErr != nil && !path.outboundFailed() {
 		defer a.proxyOpMu.Unlock()
 		a.recordPartialProbe(path)
 		return
 	}
+	a.healthMu.Lock()
+	a.recordTunDNSOutcomeLocked(path.tunDNS != nil)
+	a.healthMu.Unlock()
 	if probeErr == nil {
 		defer a.proxyOpMu.Unlock()
-		a.recordTunDNSOutcome(false)
-		a.syncAlwaysOnWFPKillSwitch(state.Settings)
 		_, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, true)
-		a.setCircuitBreakerActive(false, "")
 		if windowLen >= proxyProbeDegradedMinSamples && windowFails >= proxyProbeDegradedFailCount {
 			a.setNetworkHealth(
 				"degraded",
@@ -4160,7 +4106,6 @@ func (a *App) ensureProxyHealth(reason string) {
 		return
 	}
 
-	a.recordTunDNSOutcome(path.tunDNS != nil)
 	fails, windowFails, windowLen := a.recordProxyProbeResult(state.Settings, false)
 	severeFlapping := windowLen >= proxyProbeSevereMinSamples && windowFails >= proxyProbeSevereFailCount
 	if !a.recentOutage() || (fails < proxyHealthFailThreshold && !severeFlapping) {
@@ -4660,7 +4605,7 @@ func (a *App) Restart() (err error) {
 		a.persistTraffic()
 		if err := a.manager.StopWithoutSystemProxyCleanup(); err != nil {
 			a.logger.Error("重启前停止旧内核失败：%v", err)
-			a.setNetworkHealth("core_down", "代理内核重启失败（防漏保护生效中）", fmt.Sprintf("停止旧内核失败：%v。已保持防漏锁定，请稍后重试重启内核。", err), true)
+			a.setNetworkHealth("core_down", "代理内核重启失败"+leakLockTitleSuffix(settings), fmt.Sprintf("停止旧内核失败：%v。请稍后重试。", err), true)
 			return err
 		}
 		a.resetTrafficTracking()
@@ -4805,6 +4750,16 @@ func (a *App) clearExitInfo() {
 	if changed {
 		a.emitState()
 	}
+}
+
+func (a *App) initialPathProbeRunning() bool {
+	// 出口地区查询仍在运行时，出网状态已不再是 checking，不妨碍巡检。
+	if status, _, _, _ := a.currentNetworkHealth(); status != "checking" {
+		return false
+	}
+	a.exitInfoMu.Lock()
+	defer a.exitInfoMu.Unlock()
+	return a.exitProbeCancel != nil
 }
 
 func (a *App) verifyActiveExitIPAsync(nodeID string, node Node, settings Settings) {
@@ -4967,15 +4922,15 @@ func (a *App) handleUnexpectedCoreExit(exitErr error) {
 		a.shutdownSyncForOS("系统关机或注销")
 		return
 	}
-	state := a.store.Snapshot()
+	// 退出通知可能晚于用户主动停止或重启，持锁复核后再决定是否保留防护。
+	a.proxyOpMu.Lock()
+	defer a.proxyOpMu.Unlock()
+	state := a.store.healthSnapshot()
 	normalizeSettings(&state.Settings)
-	if !shouldRunProxy(state.Settings) || a.manager.Running() {
+	if a.isQuitting() || !shouldRunProxy(state.Settings) || a.manager.Running() {
 		return
 	}
-	a.enableTunKillSwitchIfConfigured(state.Settings)
-	if !isFullLeakLockActive(state.Settings) {
-		_ = disableWFPKillSwitch(a.logger)
-	}
+	a.protectAfterCoreFailure(state.Settings)
 	a.clearExitInfo()
 	detail := "进程意外中止"
 	if exitErr != nil {
@@ -4996,8 +4951,7 @@ func (a *App) handleUnexpectedCoreExit(exitErr error) {
 }
 
 func isFullLeakLockActive(settings Settings) bool {
-	normalizeSettings(&settings)
-	return runtime.GOOS == "windows" && settings.Tun && settings.CircuitBreaker && checkAdminPrivileges()
+	return settings.Tun && settings.CircuitBreaker && (currentWFPProtectionMode() == wfpModeTunFull || isKillSwitchActive())
 }
 
 func leakLockTitleSuffix(settings Settings) string {
@@ -5007,14 +4961,50 @@ func leakLockTitleSuffix(settings Settings) string {
 	return ""
 }
 
+// 完整 TUN 在接管前先确认物理出口防护，系统代理和仅应用接管不强制全机封锁。
+func (a *App) prepareProxyProtection(settings Settings) error {
+	if !a.syncAlwaysOnWFPKillSwitch(settings) && runtime.GOOS == "windows" && settings.Tun {
+		return errors.New("未能启用 Windows 防泄露规则，已取消启动 TUN，请检查管理员权限和防火墙服务")
+	}
+	return nil
+}
+
+func (a *App) syncRunningProtection(settings Settings) {
+	// 接替熔断的 WFP 规则未就绪前，不释放已有的防火墙保护。
+	if a.syncAlwaysOnWFPKillSwitch(settings) || !shouldUseAlwaysOnWFPKillSwitch(settings) {
+		_ = disableKillSwitch(a.root, a.logger)
+	}
+}
+
+func (a *App) protectAfterCoreFailure(settings Settings) {
+	switch wfpProtectionModeForSettings(settings) {
+	case wfpModeTunFull:
+		a.enableTunKillSwitchIfConfigured(settings)
+	case wfpModeSystemProxyGuard:
+		// 系统代理入口仍开启，不能因内核退出而放行浏览器直连 UDP。
+		a.syncAlwaysOnWFPKillSwitch(settings)
+	default:
+		// 未开启熔断时，网卡消失后不能继续封锁系统 DNS。
+		_ = disableWFPKillSwitch(a.logger)
+	}
+	if !shouldUseAlwaysOnWFPKillSwitch(settings) && isKillSwitchActive() {
+		_ = disableKillSwitch(a.root, a.logger)
+	}
+}
+
 func (a *App) syncAlwaysOnWFPKillSwitch(settings Settings) bool {
 	if a == nil || runtime.GOOS != "windows" {
 		return false
 	}
-	normalizeSettings(&settings)
 	mode := wfpProtectionModeForSettings(settings)
-	if mode == wfpModeOff || !checkAdminPrivileges() {
+	if mode == wfpModeOff {
 		_ = disableWFPKillSwitch(a.logger)
+		return false
+	}
+	if !checkAdminPrivileges() {
+		if a.logger != nil && !a.wfpPermissionWarned.Swap(true) {
+			a.logger.Warn("未以管理员身份运行，Windows 防泄露规则未启用；绕过代理的 DNS 和 WebRTC 流量不受保护")
+		}
 		return false
 	}
 	corePath := ""
@@ -5245,10 +5235,7 @@ func (a *App) restartForDirectDNS(server string) error {
 	a.persistTraffic()
 	err := a.manager.restartWithDNS(state, effectiveTun(state.Settings), server)
 	if err != nil && !a.manager.Running() {
-		a.enableTunKillSwitchIfConfigured(state.Settings)
-		if !isFullLeakLockActive(state.Settings) {
-			_ = disableWFPKillSwitch(a.logger)
-		}
+		a.protectAfterCoreFailure(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
 		msg := fmt.Sprintf("切换直连 DNS 后重启内核失败：%v。请点击「立即重启内核」或切换节点恢复。", err)
 		if isFullLeakLockActive(state.Settings) {
@@ -5258,8 +5245,7 @@ func (a *App) restartForDirectDNS(server string) error {
 		a.emitState()
 		return err
 	}
-	a.syncAlwaysOnWFPKillSwitch(state.Settings)
-	_ = disableKillSwitch(a.root, a.logger)
+	a.syncRunningProtection(state.Settings)
 	a.initTrafficBaseline(state.SelectedID, state.Nodes)
 	a.checkSelectedExit(state)
 	a.emitState()

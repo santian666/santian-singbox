@@ -125,6 +125,11 @@ var webRTCSTUNBlockPorts = []int{
 	19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309,
 }
 
+var webRTCBrowserNames = []string{
+	"SunBrowser.exe", "BitBrowser.exe", "AdsPower.exe", "MoreLogin.exe", "Hubstudio.exe", "ixBrowser.exe", "orbita.exe",
+	"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+}
+
 var tunBlockIPCIDRs = []string{
 	"0.0.0.0/8",          // 广播/本网络 (Broadcast / this host)
 	"127.0.0.0/8",        // IPv4 回环 (IPv4 loopback)
@@ -227,10 +232,7 @@ func enforceProxyEntryExclusivity(settings *Settings) {
 	if settings == nil {
 		return
 	}
-	if settings.Tun {
-		settings.SystemProxy = false
-	}
-	if settings.AppProxy {
+	if settings.Tun || settings.AppProxy {
 		settings.SystemProxy = false
 	}
 }
@@ -1753,8 +1755,9 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string
 	if configHash == "" || configHash != m.lastVerifiedConfigHash {
 		checkErr := m.checkConfig()
 		if checkErr != nil && unsupportedDNSFallback(checkErr) {
-			// 旧内核不识别 evaluate 时只退回原 DNS 配置，仍须重新校验。
+			// 仅回退旧内核不支持的解析参数，保留出口和内网隔离规则。
 			dnsPlan.legacyDNS = true
+			config["route"].(map[string]interface{})["default_domain_resolver"] = dnsPlan.dialResolver()
 			config["dns"] = buildDNSConfigForSelected(state.Settings, "proxy", dnsPlan, true, state.Nodes, node)
 			data, err = json.MarshalIndent(config, "", "  ")
 			if err != nil {
@@ -1769,7 +1772,7 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string
 			configHash = m.computeConfigVerificationHash(data)
 			checkErr = m.checkConfig()
 			if m.logger != nil {
-				m.logger.Info("当前内核不支持直连 DNS 超时回退，使用兼容配置")
+				m.logger.Warn("当前内核使用兼容 DNS 配置，不支持解析超时回退或客户端子网过滤，请更新内核")
 			}
 		}
 		if err := checkErr; err != nil {
@@ -2024,11 +2027,13 @@ func (m *SingBoxManager) CleanupStale() error {
 		}
 		waitStaleSingBoxGone(m.corePath, selfPID, 3*time.Second)
 	}
-	m.warnForeignSanTianCoresIfConflicting()
-	remaining, err := staleSingBoxPIDsForCleanup(m.corePath, selfPID)
+	// 复查与异目录冲突提示共用同一份进程快照，保留父进程归属判断。
+	processes, err := listProcesses()
 	if err != nil {
 		return fmt.Errorf("复查残留 sing-box 失败：%w", err)
 	}
+	m.warnForeignSanTianCoresIfConflicting(processes)
+	remaining := staleSingBoxPIDsFromProcesses(m.corePath, processes, selfPID, isTransientSingBoxPID)
 	if len(remaining) > 0 {
 		ids := make([]string, 0, len(remaining))
 		for _, pid := range remaining {
@@ -2040,17 +2045,13 @@ func (m *SingBoxManager) CleanupStale() error {
 }
 
 // 其他安装目录的进程不归当前实例管理，仅在核实到实际占用本实例端口的 PID 属于异目录内核时才精准提示，绝不误报或静默强杀。
-func (m *SingBoxManager) warnForeignSanTianCoresIfConflicting() {
+func (m *SingBoxManager) warnForeignSanTianCoresIfConflicting(processes []processInfo) {
 	if m.logger == nil {
 		return
 	}
 	mixedPort := m.lastMixedPort
 	if mixedPort <= 0 {
 		mixedPort = 20808
-	}
-	processes, err := listProcesses()
-	if err != nil {
-		return
 	}
 	foreignByPID := make(map[int]processInfo)
 	for _, item := range orphanedForeignSanTianCores(m.corePath, processes, sanTianAppExeExists) {
@@ -2179,7 +2180,7 @@ func staleSingBoxPIDsForCleanup(corePath string, selfPID int) ([]int, error) {
 	if normalizeAppProxyPath(corePath) == "" {
 		return nil, nil
 	}
-	processes, err := listProcesses()
+	processes, err := listProcessesMatching([]string{"sing-box.exe"})
 	if err != nil {
 		return nil, err
 	}
@@ -2195,17 +2196,6 @@ func waitStaleSingBoxGone(path string, selfPID int, timeout time.Duration) {
 		}
 		time.Sleep(120 * time.Millisecond)
 	}
-}
-
-func staleSingBoxPIDsByPath(corePath string) ([]int, error) {
-	if normalizeAppProxyPath(corePath) == "" {
-		return nil, nil
-	}
-	processes, err := listProcesses()
-	if err != nil {
-		return nil, err
-	}
-	return staleSingBoxPIDsFromProcesses(corePath, processes, 0, isTransientSingBoxPID), nil
 }
 
 func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, waitProcessGone bool) error {
@@ -2284,7 +2274,7 @@ func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, wa
 	}
 	closeKillOnCloseJob(processJob)
 	if runtime.GOOS == "windows" && waitProcessGone {
-		waitProcessPathGone(m.corePath, 3*time.Second)
+		waitStaleSingBoxGone(m.corePath, 0, 3*time.Second)
 	}
 	if runtime.GOOS == "windows" {
 		if cleanupTun {
@@ -2922,15 +2912,11 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 	}, outbounds...)
 
 	final := "proxy"
-	defaultResolver := "direct-dns"
 	route := map[string]interface{}{
-		"auto_detect_interface": true,
-		"default_domain_resolver": map[string]interface{}{
-			"server":   defaultResolver,
-			"strategy": "prefer_ipv4",
-		},
-		"rules": buildRouteRulesForSelected(settings, state.Nodes, selected, includeRemoteRuleSets),
-		"final": final,
+		"auto_detect_interface":   true,
+		"default_domain_resolver": dnsPlan.dialResolver(),
+		"rules":                   buildRouteRulesForSelected(settings, state.Nodes, selected, includeRemoteRuleSets),
+		"final":                   final,
 	}
 	if includeRemoteRuleSets {
 		if ruleSets := buildRuleSets(settings, cachePath); len(ruleSets) > 0 {
@@ -3260,6 +3246,15 @@ func configStringValues(value interface{}) []string {
 	default:
 		return nil
 	}
+}
+
+func stringSliceContainsFold(items []string, value string) bool {
+	for _, item := range items {
+		if strings.EqualFold(item, value) {
+			return true
+		}
+	}
+	return false
 }
 
 func stringSliceContains(items []string, value string) bool {
@@ -4186,47 +4181,13 @@ func activeProxyInboundTags(settings Settings, proxyMapCount int) []string {
 	return tags
 }
 
-func buildUniversalAntiLeakRouteRules(settings Settings, inboundTags []string) []map[string]interface{} {
-	if len(inboundTags) == 0 {
-		return nil
-	}
-	selfPorts := []int{clashAPIPort}
-	if settings.MixedPort > 0 && settings.MixedPort != clashAPIPort {
-		selfPorts = append([]int{settings.MixedPort}, selfPorts...)
-	}
+// 同一入口的 STUN 和加密 DNS 拒绝规则共用匹配范围，应用专用模式另加进程限制。
+func antiLeakRules(inbounds []string) []map[string]interface{} {
 	return []map[string]interface{}{
-		{
-			"inbound": append([]string(nil), inboundTags...),
-			"ip_cidr": []string{"127.0.0.0/8", "::1/128"},
-			"port":    selfPorts,
-			"action":  "reject",
-		},
-		{
-			"inbound":  append([]string(nil), inboundTags...),
-			"protocol": "stun",
-			"action":   "reject",
-		},
-		{
-			"inbound": append([]string(nil), inboundTags...),
-			"port":    append([]int(nil), webRTCSTUNBlockPorts...),
-			"action":  "reject",
-		},
-		{
-			"inbound": append([]string(nil), inboundTags...),
-			"port":    []int{853},
-			"action":  "reject",
-		},
-		{
-			"inbound": append([]string(nil), inboundTags...),
-			"domain":  append([]string(nil), domesticDoHBypassDomains...),
-			"action":  "reject",
-		},
-		{
-			"inbound": append([]string(nil), inboundTags...),
-			"ip_cidr": append([]string(nil), domesticDoHBypassIPCIDRs...),
-			"port":    []int{443, 853},
-			"action":  "reject",
-		},
+		{"inbound": inbounds, "protocol": "stun", "action": "reject"},
+		{"inbound": inbounds, "port": append([]int{853}, webRTCSTUNBlockPorts...), "action": "reject"},
+		{"inbound": inbounds, "domain": slices.Clone(domesticDoHBypassDomains), "action": "reject"},
+		{"inbound": inbounds, "ip_cidr": slices.Clone(domesticDoHBypassIPCIDRs), "port": []int{443}, "action": "reject"},
 	}
 }
 
@@ -4241,10 +4202,23 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 		{"protocol": "dns", "action": "hijack-dns"},
 	}
 	rules = append(rules, buildLocalMetadataBlockRouteRule())
-	rules = append(rules, buildExternalProxyDirectRules(settings)...)
 	proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
+	// 先处理泄露风险，再允许外部端点、进程或 NTP 直连。
+	inbounds := activeProxyInboundTags(settings, len(proxyMapNodes))
+	selfPorts := []int{clashAPIPort}
+	if settings.MixedPort > 0 && settings.MixedPort != clashAPIPort {
+		selfPorts = append(selfPorts, settings.MixedPort)
+	}
+	rules = append(rules, map[string]interface{}{
+		"inbound": inbounds, "ip_cidr": []string{"127.0.0.0/8", "::1/128"}, "port": selfPorts, "action": "reject",
+	})
+	rules = append(rules, antiLeakRules(inbounds)...)
+	var appRules []map[string]interface{}
+	if settings.AppProxy {
+		appRules = appProxyRouteRules(settings)
+	}
+	appOnly := appProxyOnlyTun(settings)
 	if settings.Tun {
-		rules = append(rules, buildTunStabilityRouteRules()...)
 		if !nodeSupportsIPv6(selected) {
 			rules = append(rules, map[string]interface{}{
 				"inbound":    []string{"tun-in"},
@@ -4252,18 +4226,40 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 				"action":     "reject",
 			})
 		}
-		if settings.ProxyMap {
-			rules = append(rules, map[string]interface{}{
-				"inbound":      []string{"tun-in"},
-				"network":      "udp",
-				"process_name": []string{"SunBrowser.exe", "BitBrowser.exe", "AdsPower.exe", "MoreLogin.exe", "Hubstudio.exe", "ixBrowser.exe", "orbita.exe"},
-				"action":       "reject",
-			})
+		// 浏览器的非标准端口 UDP 不能命中后面的直连规则或借用其他窗口的映射。
+		rules = append(rules, map[string]interface{}{
+			"inbound":      []string{"tun-in"},
+			"network":      "udp",
+			"process_name": slices.Clone(webRTCBrowserNames),
+			"action":       "reject",
+		})
+	} else if appOnly {
+		for _, appRule := range appRules {
+			// 精确路径和目录正则分别匹配，不能合为同一条规则。
+			tun := []string{"tun-in"}
+			guards := append(antiLeakRules(tun), map[string]interface{}{"inbound": tun, "network": "udp", "port": []int{443}, "action": "reject"})
+			if !nodeSupportsIPv6(selected) {
+				guards = append(guards, map[string]interface{}{"inbound": tun, "ip_version": 6, "action": "reject"})
+			}
+			for _, guard := range guards {
+				for _, key := range []string{"process_path", "process_path_regex"} {
+					if matcher, ok := appRule[key]; ok {
+						guard[key] = matcher
+					}
+				}
+			}
+			rules = append(rules, guards...)
 		}
-	} else if appProxyOnlyTun(settings) {
-		rules = append(rules, buildAppProxyOnlyTunStabilityRules(settings, selected)...)
 	}
-	rules = append(rules, buildUniversalAntiLeakRouteRules(settings, activeProxyInboundTags(settings, len(proxyMapNodes)))...)
+	if settings.Tun || appOnly {
+		rules = append(rules, buildTunStabilityRouteRules()...)
+	}
+	if settings.Tun {
+		rules = append(rules, map[string]interface{}{
+			"inbound": []string{"tun-in"}, "network": "udp", "port": []int{135, 137, 138, 139, 443, 1900, 5353}, "action": "reject",
+		})
+	}
+	rules = append(rules, buildExternalProxyDirectRules(settings)...)
 	if settings.ProxyMap {
 		for index := range proxyMapNodes {
 			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
@@ -4276,17 +4272,13 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			})
 		}
 	}
-	if settings.AppProxy {
-		if appRules := appProxyRouteRules(settings); len(appRules) > 0 {
-			rules = append(rules, appRules...)
-		}
-		if appProxyOnlyTun(settings) {
-			rules = append(rules, map[string]interface{}{
-				"inbound":  []string{"tun-in"},
-				"action":   "route",
-				"outbound": "direct",
-			})
-		}
+	rules = append(rules, appRules...)
+	if appOnly {
+		rules = append(rules, map[string]interface{}{
+			"inbound":  []string{"tun-in"},
+			"action":   "route",
+			"outbound": "direct",
+		})
 	}
 	rules = append(rules,
 		map[string]interface{}{"clash_mode": "global", "action": "route", "outbound": "proxy"},
@@ -4509,17 +4501,6 @@ func buildTunStabilityRouteRules() []map[string]interface{} {
 		},
 		{
 			"inbound": []string{"tun-in"},
-			"network": "udp",
-			"port":    []int{135, 137, 138, 139, 443, 1900, 3478, 3479, 3480, 3481, 5349, 5353, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309},
-			"action":  "reject",
-		},
-		{
-			"inbound":  []string{"tun-in"},
-			"protocol": "stun",
-			"action":   "reject",
-		},
-		{
-			"inbound": []string{"tun-in"},
 			"ip_cidr": append([]string(nil), tunBlockIPCIDRs...),
 			"action":  "reject",
 		},
@@ -4529,69 +4510,6 @@ func buildTunStabilityRouteRules() []map[string]interface{} {
 			"action":         "reject",
 		},
 	}
-}
-
-func buildAppProxyOnlyTunStabilityRules(settings Settings, selected Node) []map[string]interface{} {
-	rules := []map[string]interface{}{
-		{
-			"inbound":            []string{"tun-in"},
-			"process_path_regex": tunBypassProcessPathRegex(),
-			"action":             "route",
-			"outbound":           "direct",
-		},
-		{
-			"inbound":      []string{"tun-in"},
-			"process_name": tunBypassProcessNames(),
-			"action":       "route",
-			"outbound":     "direct",
-		},
-		{
-			"inbound":  []string{"tun-in"},
-			"network":  "udp",
-			"port":     []int{123},
-			"action":   "route",
-			"outbound": "direct",
-		},
-		{
-			"inbound": []string{"tun-in"},
-			"ip_cidr": append([]string(nil), tunBlockIPCIDRs...),
-			"action":  "reject",
-		},
-		{
-			"inbound":        []string{"tun-in"},
-			"source_ip_cidr": append([]string(nil), tunBlockIPCIDRs...),
-			"action":         "reject",
-		},
-	}
-	for _, appRule := range appProxyRouteRules(settings) {
-		withMatcher := func(extra map[string]interface{}) map[string]interface{} {
-			item := map[string]interface{}{
-				"inbound": []string{"tun-in"},
-				"action":  "reject",
-			}
-			if paths, ok := appRule["process_path"].([]string); ok && len(paths) > 0 {
-				item["process_path"] = append([]string(nil), paths...)
-			}
-			if rx, ok := appRule["process_path_regex"].([]string); ok && len(rx) > 0 {
-				item["process_path_regex"] = append([]string(nil), rx...)
-			}
-			for k, v := range extra {
-				item[k] = v
-			}
-			return item
-		}
-		rules = append(rules,
-			withMatcher(map[string]interface{}{"protocol": "stun"}),
-			withMatcher(map[string]interface{}{"network": "udp", "port": []int{443, 3478, 3479, 3480, 3481, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309}}),
-			withMatcher(map[string]interface{}{"port": []int{853}}),
-			withMatcher(map[string]interface{}{"domain": append([]string(nil), domesticDoHBypassDomains...)}),
-			withMatcher(map[string]interface{}{"ip_cidr": append([]string(nil), domesticDoHBypassIPCIDRs...), "port": []int{443, 853}}),
-		)
-		if !nodeSupportsIPv6(selected) {
-			rules = append(rules, withMatcher(map[string]interface{}{"ip_version": 6}))
-		}
-	}
-	return rules
 }
 
 func tunBypassProcessPathRegex() []string {
@@ -4884,8 +4802,21 @@ func buildDNSConfig(settings Settings, final string, dnsPlan autoDNSPlan, includ
 
 func unsupportedDNSFallback(err error) bool {
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "route.default_domain_resolver") && strings.Contains(msg, `unknown field "timeout"`) {
+		return true
+	}
 	return strings.Contains(msg, "dns.rules[") && (strings.Contains(msg, "evaluate") ||
-		strings.Contains(msg, "match_response") || strings.Contains(msg, `unknown field "timeout"`))
+		strings.Contains(msg, "match_response") || strings.Contains(msg, `unknown field "timeout"`) ||
+		strings.Contains(msg, `unknown field "remove_client_subnet"`))
+}
+
+func (plan autoDNSPlan) dialResolver() map[string]interface{} {
+	// 节点引导与直连拨号不经过入站 DNS 规则，单独限制等待时间。
+	resolver := map[string]interface{}{"server": "direct-dns", "strategy": "prefer_ipv4"}
+	if !plan.legacyDNS {
+		resolver["timeout"] = "2500ms"
+	}
+	return resolver
 }
 
 func (plan autoDNSPlan) requestFallback(settings Settings) bool {
@@ -4940,13 +4871,36 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	}
 
 	dnsRules := []map[string]interface{}{}
+	if !dnsPlan.legacyDNS {
+		dnsRules = append(dnsRules, map[string]interface{}{"action": "route-options", "remove_client_subnet": true})
+	}
+	// 单标签主机名、私网反查和虚拟地址反查都不能送往公网解析器。
+	privateNames := map[string]interface{}{
+		"domain":        []string{"localhost"},
+		"domain_suffix": slices.Clone(intranetDomainSuffixes),
+		"domain_regex": []string{
+			`^[^.]+\.?$`,
+			`(^|\.)(10|127|168\.192|254\.169|(1[6-9]|2[0-9]|3[01])\.172)\.in-addr\.arpa\.?$`,
+			`(^|\.)([cd]\.f|[89ab]\.e\.f)\.ip6\.arpa\.?$`,
+		},
+		"action": "predefined", "rcode": "NXDOMAIN",
+	}
+	if settings.FakeDNS {
+		dnsRules = append(dnsRules, map[string]interface{}{
+			"domain_suffix": []string{"18.198.in-addr.arpa", "19.198.in-addr.arpa"},
+			"action":        "predefined", "rcode": "NXDOMAIN",
+		})
+	}
 	if settings.ProxyMap {
 		proxyMapNodes := proxyMapNodesForSettings(nodes, settings)
+		var mapInbounds []string
+		mapRulesStart := len(dnsRules)
 		for index := range proxyMapNodes {
 			if settings.disabledMapPorts[proxyMapPort(settings, index)] {
 				continue
 			}
 			dnsTag := proxyMapDNSTag(index)
+			mapInbounds = append(mapInbounds, proxyMapInboundTag(index))
 			servers = append(servers, map[string]interface{}{
 				"tag":    dnsTag,
 				"type":   dnsPlan.Remote.Type,
@@ -4959,31 +4913,24 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 				"server":  dnsTag,
 			})
 		}
+		if len(mapInbounds) > 0 {
+			// 映射入口对内网名本地否定，不交给映射节点，也不借用本机网关。
+			guard := maps.Clone(privateNames)
+			guard["inbound"] = mapInbounds
+			dnsRules = slices.Insert(dnsRules, mapRulesStart, guard)
+		}
 	}
-
-	if settings.Tun && !nodeSupportsIPv6(selected) {
-		dnsRules = append(dnsRules, map[string]interface{}{
-			"inbound":    []string{"tun-in"},
-			"query_type": []string{"AAAA"},
-			"action":     "predefined",
-			"rcode":      "NOERROR",
-		})
-	} else if settings.FakeDNS {
-		dnsRules = append(dnsRules, map[string]interface{}{
-			"query_type": []string{"AAAA"},
-			"action":     "predefined",
-			"rcode":      "NOERROR",
-		})
-	}
-
-	directDNSServer := "local"
-	if effectiveTun(settings) {
-		directDNSServer = "direct-dns"
-	}
-	dnsRules = append(dnsRules, map[string]interface{}{"clash_mode": "direct", "action": "route", "server": directDNSServer})
 
 	if settings.FakeDNS {
-		dnsRules = append(dnsRules, map[string]interface{}{
+		aaaa := map[string]interface{}{
+			"query_type": []string{"AAAA"},
+			"action":     "predefined",
+			"rcode":      "NOERROR",
+		}
+		if settings.Tun && !nodeSupportsIPv6(selected) {
+			aaaa["inbound"] = []string{"tun-in"}
+		}
+		dnsRules = append(dnsRules, aaaa, map[string]interface{}{
 			"query_type": []string{"HTTPS", "SVCB"},
 			"action":     "reject",
 		})
@@ -4998,35 +4945,30 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	} else if directIsPrivate {
 		privateLANServer = "direct-dns"
 	}
-	intranetSuffixes := slices.Clone(intranetDomainSuffixes)
-	if privateLANServer != "" {
-		lanRule := map[string]interface{}{
-			"domain":        []string{"localhost"},
-			"domain_suffix": intranetSuffixes,
-			"action":        "route",
-			"server":        privateLANServer,
+	addPrivateDNS := func(rule map[string]interface{}) {
+		if privateLANServer == "" {
+			rule["action"], rule["rcode"] = "predefined", "NXDOMAIN"
+		} else {
+			delete(rule, "rcode")
+			rule["action"], rule["server"] = "route", privateLANServer
+			if !dnsPlan.legacyDNS {
+				rule["timeout"] = "1500ms"
+			}
 		}
-		if !dnsPlan.legacyDNS {
-			lanRule["timeout"] = "1500ms"
-		}
-		dnsRules = append(dnsRules, lanRule)
-	} else {
-		dnsRules = append(dnsRules,
-			map[string]interface{}{
-				"domain":     []string{"localhost"},
-				"query_type": []string{"A"},
-				"action":     "predefined",
-				"rcode":      "NOERROR",
-				"answer":     []string{"localhost. IN A 127.0.0.1"},
-			},
-			map[string]interface{}{
-				"domain":        []string{"localhost"},
-				"domain_suffix": intranetSuffixes,
-				"action":        "predefined",
-				"rcode":         "NXDOMAIN",
-			},
-		)
+		dnsRules = append(dnsRules, rule)
 	}
+	if privateLANServer == "" {
+		dnsRules = append(dnsRules, map[string]interface{}{
+			"domain": []string{"localhost"}, "query_type": []string{"A"},
+			"action": "predefined", "rcode": "NOERROR", "answer": []string{"localhost. IN A 127.0.0.1"},
+		})
+	}
+	addPrivateDNS(privateNames)
+	directDNSServer := "local"
+	if effectiveTun(settings) {
+		directDNSServer = "direct-dns"
+	}
+	dnsRules = append(dnsRules, map[string]interface{}{"clash_mode": "direct", "action": "route", "server": directDNSServer})
 
 	bootstrapDomains := extractNodeServerDomains(nodes)
 	bootstrapSeen := make(map[string]bool, len(bootstrapDomains)+4)
@@ -5048,54 +4990,19 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			bootstrapDomains = append(bootstrapDomains, ntpDomain)
 		}
 	}
-	if len(bootstrapDomains) > 0 {
-		intranetBootstrap, publicBootstrap := splitIntranetOnlyDomains(bootstrapDomains)
-		if len(intranetBootstrap) > 0 && privateLANServer != "" {
-			r := map[string]interface{}{"domain": intranetBootstrap, "action": "route", "server": privateLANServer}
-			if !dnsPlan.legacyDNS {
-				r["timeout"] = "1500ms"
-			}
-			dnsRules = append(dnsRules, r)
-		} else if len(intranetBootstrap) > 0 {
-			dnsRules = append(dnsRules, map[string]interface{}{"domain": intranetBootstrap, "action": "predefined", "rcode": "NXDOMAIN"})
+	// 内网引导域名已由前面的单标签和保留后缀规则覆盖。
+	if _, publicBootstrap := splitIntranetOnlyDomains(bootstrapDomains); len(publicBootstrap) > 0 {
+		bootstrapRule := map[string]interface{}{"domain": publicBootstrap, "action": "route", "server": "direct-dns"}
+		if !dnsPlan.legacyDNS {
+			bootstrapRule["timeout"] = "2500ms"
 		}
-		if len(publicBootstrap) > 0 {
-			bootstrapRule := map[string]interface{}{
-				"domain": publicBootstrap,
-				"action": "route",
-				"server": "direct-dns",
-			}
-			if !dnsPlan.legacyDNS {
-				bootstrapRule["timeout"] = "2500ms"
-			}
-			dnsRules = append(dnsRules, bootstrapRule)
-		}
+		dnsRules = append(dnsRules, bootstrapRule)
 	}
 
 	if directDomains, _ := parseDirectEntries(settings.DirectDomains); len(directDomains) > 0 {
 		intranetCustom, otherCustom := splitIntranetOnlyDomains(directDomains)
 		if len(intranetCustom) > 0 {
-			if privateLANServer != "" {
-				r := map[string]interface{}{
-					"domain":        intranetCustom,
-					"domain_suffix": intranetCustom,
-					"clash_mode":    "rule",
-					"action":        "route",
-					"server":        privateLANServer,
-				}
-				if !dnsPlan.legacyDNS {
-					r["timeout"] = "1500ms"
-				}
-				dnsRules = append(dnsRules, r)
-			} else {
-				dnsRules = append(dnsRules, map[string]interface{}{
-					"domain":        intranetCustom,
-					"domain_suffix": intranetCustom,
-					"clash_mode":    "rule",
-					"action":        "predefined",
-					"rcode":         "NXDOMAIN",
-				})
-			}
+			addPrivateDNS(map[string]interface{}{"domain": intranetCustom, "domain_suffix": intranetCustom, "clash_mode": "rule"})
 		}
 		if len(otherCustom) > 0 {
 			customServer := "direct-dns"
@@ -5582,17 +5489,6 @@ func firstUnboundTCPPort(host string, ports []int) int {
 		}
 	}
 	return 0
-}
-
-func waitProcessPathGone(path string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		pids, err := staleSingBoxPIDsByPath(path)
-		if err == nil && len(pids) == 0 {
-			return
-		}
-		time.Sleep(120 * time.Millisecond)
-	}
 }
 
 func terminateProcess(cmd *exec.Cmd) error {
