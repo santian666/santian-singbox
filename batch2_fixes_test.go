@@ -23,10 +23,11 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 		for _, legacy := range []bool{false, true} {
 			plan := defaultAutoDNSPlan()
 			plan.legacyDNS = legacy
+			plan.Direct.Server, plan.BackupServer = "192.168.1.1", "223.5.5.5"
 			manager := &SingBoxManager{
-				cmd:                &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}},
-				runningDirectDNS:   "192.168.1.1",
-				runningDNSFallback: plan.requestFallback(state.Settings),
+				cmd:              &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}},
+				runningDirectDNS: plan.Direct.Server,
+				runningDNSBackup: plan.requestBackup(state.Settings),
 			}
 			checker := newDirectDNSHealthChecker(&App{store: &Store{state: state}, manager: manager})
 			checker.getFingerprint = nil
@@ -35,7 +36,7 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 			checker.probeDNS = func(server string) (time.Duration, bool) { return time.Millisecond, server == "223.5.5.5" }
 			checker.resolvePlan = func() (string, string) { return "223.5.5.5", "fallback" }
 			var restarts int
-			checker.restart = func(string) error { restarts++; return nil }
+			checker.restart = func(string, string) error { restarts++; return nil }
 			for i := 0; i < directDNSFailThreshold; i++ {
 				checker.CheckHealth()
 			}
@@ -71,7 +72,7 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 		checker.resolvePlan = func() (string, string) {
 			return "223.5.5.5", "fallback"
 		}
-		checker.restart = func(server string) error {
+		checker.restart = func(server, _ string) error {
 			restarts.Add(1)
 			switchedTo = server
 			return nil
@@ -114,7 +115,7 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 		checker.resolvePlan = func() (string, string) {
 			return "223.5.5.5", "fallback"
 		}
-		checker.restart = func(string) error {
+		checker.restart = func(string, string) error {
 			restarts.Add(1)
 			return nil
 		}
@@ -160,7 +161,7 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 		checker.resolvePlan = func() (string, string) {
 			return "223.5.5.5", "fallback"
 		}
-		checker.restart = func(server string) error {
+		checker.restart = func(server, _ string) error {
 			restarts.Add(1)
 			return nil
 		}
@@ -169,6 +170,68 @@ func TestBatch2DirectDNSRecoversForIPNodeAndHealthyProxy(t *testing.T) {
 			t.Fatalf("expected independent direct DNS recovery when TUN DNS fails repeatedly while proxy is healthy, restarts=%d", restarts.Load())
 		}
 	})
+}
+
+func TestDirectDNSBackupRecovery(t *testing.T) {
+	const primary, backup = "192.168.1.1", "223.5.5.5"
+	original := detectPhysicalDNSServersFunc
+	detectPhysicalDNSServersFunc = func() ([]string, []string) { return []string{primary, backup}, nil }
+	defer func() { detectPhysicalDNSServersFunc = original }()
+	for _, tc := range []struct {
+		name                 string
+		noCandidate, recover bool
+	}{
+		{name: "代理正常但主备持续失败"},
+		{name: "没有可用候选", noCandidate: true},
+		{name: "候选复核期间备用恢复", recover: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := benchmarkState(1)
+			state.Settings = Settings{Tun: true, Mode: "rule"}
+			state.Nodes[0].Outbound = map[string]any{"server": "entry.example.com"}
+			manager := &SingBoxManager{
+				cmd:              &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}},
+				runningDirectDNS: primary, runningDNSBackup: backup,
+			}
+			app := &App{store: &Store{state: state}, manager: manager}
+			checker := newDirectDNSHealthChecker(app)
+			checker.getFingerprint, checker.invalidateCache = nil, nil
+			checker.checkCycleInterval = 1
+			checker.probeHost = func(string, string) (time.Duration, bool) {
+				t.Fatal("正常出网时不得外发节点域名")
+				return 0, true
+			}
+			var backupChecks atomic.Int32
+			checker.probeDNS = func(server string) (time.Duration, bool) {
+				switch server {
+				case backup:
+					return time.Millisecond, backupChecks.Add(1) > 1 && tc.recover
+				case "119.29.29.29":
+					return time.Millisecond, !tc.noCandidate
+				case "9.9.9.9":
+					return 2 * time.Millisecond, !tc.noCandidate
+				}
+				return 0, false
+			}
+			switches := 0
+			checker.restart = func(server, nextBackup string) error {
+				switches++
+				if server != "119.29.29.29" || nextBackup != "9.9.9.9" {
+					t.Fatalf("未沿用实测主备：%s / %s", server, nextBackup)
+				}
+				return nil
+			}
+			for i := 1; i < directDNSFailThreshold; i++ {
+				if checker.CheckHealth() || switches != 0 {
+					t.Fatal("不应因短时波动重启")
+				}
+			}
+			want := !tc.noCandidate && !tc.recover
+			if checker.CheckHealth() != want || (switches == 1) != want || backupChecks.Load() == 0 || app.recoveryInProgress.Load() {
+				t.Fatalf("切换次数=%d，备用复核次数=%d", switches, backupChecks.Load())
+			}
+		})
+	}
 }
 
 func TestNodeDNSRecoveryAfterConfirmedOutage(t *testing.T) {
@@ -208,7 +271,7 @@ func TestNodeDNSRecoveryAfterConfirmedOutage(t *testing.T) {
 			state := benchmarkState(1)
 			state.Nodes[0].Outbound = map[string]any{"type": "anytls", "server": tc.host}
 			state.Settings = Settings{Tun: true, Mode: "rule", MixedPort: testServerPort(t, proxy.URL), DirectDomains: "office.example.com"}
-			manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: primary, runningDNSFallback: true}
+			manager := &SingBoxManager{cmd: &exec.Cmd{Process: &os.Process{Pid: 0x7fffffff}}, runningDirectDNS: primary, runningDNSBackup: backup}
 			app := &App{store: &Store{state: state}, manager: manager}
 			app.recordProxyProbeResult(state.Settings, false)
 			app.recordProxyProbeResult(state.Settings, false)
@@ -231,7 +294,7 @@ func TestNodeDNSRecoveryAfterConfirmedOutage(t *testing.T) {
 				}
 				return time.Millisecond, !tc.backupFails
 			}
-			checker.restart = func(server string) error {
+			checker.restart = func(server, _ string) error {
 				if server != backup || primaryCalls < 2 || backupCalls != 1 {
 					t.Fatal("切换前未确认主备对同一节点的解析差异")
 				}
@@ -249,13 +312,13 @@ func TestNodeDNSRecoveryAfterConfirmedOutage(t *testing.T) {
 	}
 }
 
-func TestBatch2ProbeTunHostsSurvives1200msBackupDNSFallback(t *testing.T) {
+func TestBatch2ProbeTunHostsSurvivesBackupDNSFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 
 	lookup := func(pCtx context.Context, _, host string) ([]net.IP, error) {
 		select {
-		case <-time.After(1300 * time.Millisecond): // 1200ms sing-box evaluate + 100ms backup reply
+		case <-time.After(1300 * time.Millisecond): // 主解析 800ms，备用响应 500ms
 			return []net.IP{net.ParseIP("183.3.226.35")}, nil
 		case <-pCtx.Done():
 			return nil, pCtx.Err()

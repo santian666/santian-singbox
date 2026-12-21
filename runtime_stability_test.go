@@ -137,7 +137,7 @@ func TestDNSRecheckSupersededByUser(t *testing.T) {
 		app.preemptBackgroundChecks()
 		return app.proxyOpMu.TryLock()
 	}
-	checker.restart = func(string) error {
+	checker.restart = func(string, string) error {
 		t.Fatal("已过期的 DNS 决策不得重启内核")
 		return nil
 	}

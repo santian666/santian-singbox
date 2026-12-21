@@ -163,6 +163,7 @@ type autoDNSPlan struct {
 	Direct         dnsProbeCandidate
 	Remote         dnsProbeCandidate
 	DirectSource   string
+	BackupServer   string
 	IntranetServer string
 	legacyDNS      bool
 }
@@ -303,7 +304,7 @@ type SingBoxManager struct {
 	missingFakeIPLogCount  int
 	lastMissingFakeIPLogAt time.Time
 	runningDirectDNS       string
-	runningDNSFallback     bool
+	runningDNSBackup       string
 	lastVerifiedConfigHash string
 	cachedConfigMode       ConfigMode
 	cachedConfigModes      map[string]ConfigMode
@@ -403,6 +404,21 @@ func (m *SingBoxManager) RunningDirectDNS() string {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
 	return m.runningDirectDNS
+}
+
+func (m *SingBoxManager) runningDNSPlan() autoDNSPlan {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return pinnedDNSPlan(m.runningDirectDNS, m.runningDNSBackup)
+}
+
+func pinnedDNSPlan(server, backup string) autoDNSPlan {
+	return autoDNSPlan{
+		Direct:       dnsProbeCandidate{Type: "udp", Server: server},
+		Remote:       remoteDNSCandidates[0],
+		DirectSource: "pinned",
+		BackupServer: backup,
+	}
 }
 
 func (m *SingBoxManager) CurrentPID() int {
@@ -1546,6 +1562,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 
 	wasRunning := m.cmd != nil && m.cmd.Process != nil
 	cleanupTun := wasRunning && effectiveTun(state.Settings)
+	previousDNS := m.runningDNSPlan()
 	if wasRunning {
 		if m.logger != nil {
 			m.logger.Info("新内核已准备完成，正在快速切换 sing-box")
@@ -1562,7 +1579,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 	swapped, err := swapCoreFiles(pairs)
 	if err != nil {
 		if wasRunning {
-			if startErr := m.startLocked(state, ""); startErr != nil {
+			if startErr := m.startLocked(state, previousDNS); startErr != nil {
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("替换 sing-box 组件失败：%w", err), fmt.Errorf("恢复旧内核代理失败：%w", startErr))
 			}
@@ -1574,7 +1591,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 	m.resetCoreVersionCache()
 
 	if wasRunning {
-		if err := m.startLocked(state, ""); err != nil {
+		if err := m.startLocked(state, previousDNS); err != nil {
 			_ = m.stopLocked(false, cleanupTun, true)
 			rollbackErr := rollbackCoreFiles(swapped)
 			m.resetCoreVersionCache()
@@ -1582,7 +1599,7 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("新内核启动失败：%w", err), fmt.Errorf("恢复旧内核文件失败：%w", rollbackErr))
 			}
-			if restoreErr := m.startLocked(state, ""); restoreErr != nil {
+			if restoreErr := m.startLocked(state, previousDNS); restoreErr != nil {
 				_ = m.stopLocked(true, true, true)
 				return errors.Join(fmt.Errorf("新内核启动失败：%w", err), fmt.Errorf("旧内核恢复启动失败：%w", restoreErr))
 			}
@@ -1601,16 +1618,53 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 }
 
 var resolveDirectDNSPlanFunc = resolveDirectDNSPlan
+var errTunDNSUnavailable = errors.New("直连 DNS 两轮探测均未通过，未接管 TUN，请检查物理网卡和 DNS 连接")
+
+func (m *SingBoxManager) startupDNSPlan(state PersistState) (autoDNSPlan, error) {
+	_, wasTun, _ := m.CachedRuntimeInfo()
+	if effectiveTun(state.Settings) && !wasTun {
+		// 首次接管前不能直接沿用测速或系统代理留下的旧网络缓存。
+		invalidateDirectDNSCache()
+	}
+	plan := resolveDirectDNSPlanFunc(m.logger)
+	if plan.Direct.Server == "" {
+		// 更新交接或网卡刚恢复时可能短暂无响应，只追加一轮有界探测。
+		plan = resolveDirectDNSPlanFunc(m.logger)
+	}
+	if plan.Direct.Server != "" {
+		return plan, nil
+	}
+	if previous := m.runningDNSPlan(); previous.Direct.Server != "" && (wasTun || !effectiveTun(state.Settings)) {
+		if m.logger != nil {
+			m.logger.Warn("直连 DNS 复测未通过，沿用当前内核的解析配置，等待巡检")
+		}
+		return previous, nil
+	}
+	if effectiveTun(state.Settings) {
+		return autoDNSPlan{}, errTunDNSUnavailable
+	}
+	// 系统代理和独立映射仍可通过 IP 节点出网，不能据此判定节点失效。
+	if m.logger != nil {
+		m.logger.Warn("直连 DNS 复测未通过，临时使用默认地址，未启用备用解析，等待巡检")
+	}
+	plan.Direct = dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]}
+	plan.BackupServer = ""
+	return plan, nil
+}
 
 func (m *SingBoxManager) Start(state PersistState) error {
+	return m.startWithDNS(state, autoDNSPlan{})
+}
+
+func (m *SingBoxManager) startWithDNS(state PersistState, plan autoDNSPlan) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.startWithTunRetryLocked(state, "")
+	return m.startWithTunRetryLocked(state, plan)
 }
 
 var errTunNotReady = errors.New("TUN 网卡或路由未就绪")
 
-func (m *SingBoxManager) startWithTunRetryLocked(state PersistState, directDNS string) error {
+func (m *SingBoxManager) startWithTunRetryLocked(state PersistState, directDNS autoDNSPlan) error {
 	err := m.startLocked(state, directDNS)
 	if !errors.Is(err, errTunNotReady) || !effectiveTun(state.Settings) || runtime.GOOS != "windows" {
 		return err
@@ -1627,7 +1681,7 @@ var (
 	errBatchOutbounds = errors.New("异常出站超过自动隔离范围")
 )
 
-func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error {
+func (m *SingBoxManager) startLocked(state PersistState, directDNS autoDNSPlan) error {
 	normalizeSettings(&state.Settings)
 	if m.cmd != nil && m.cmd.Process != nil {
 		return errors.New("sing-box 已在运行")
@@ -1659,7 +1713,7 @@ func (m *SingBoxManager) startLocked(state PersistState, directDNS string) error
 	return nil
 }
 
-func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string) error {
+func (m *SingBoxManager) startRuntimeLocked(state PersistState, dnsPlan autoDNSPlan) error {
 	m.repairedRemovedTags = nil
 	m.disabledProxyMapPorts = nil
 	m.syncDisabledProxyMapListLocked()
@@ -1696,12 +1750,14 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string
 			}
 		}
 	}
-	dnsPlan := defaultAutoDNSPlan()
-	if directDNS == "" {
-		dnsPlan = resolveDirectDNSPlanFunc(m.logger)
-	} else {
-		dnsPlan.Direct.Server = directDNS
-		dnsPlan.DirectSource = "pinned"
+	if dnsPlan.Direct.Server == "" {
+		var err error
+		dnsPlan, err = m.startupDNSPlan(state)
+		if err != nil {
+			return err
+		}
+	}
+	if dnsPlan.DirectSource == "pinned" {
 		dnsPlan.IntranetServer = detectPrivateIntranetDNS()
 	}
 	if err := m.ensureRuleSets(state.Settings); err != nil {
@@ -1931,7 +1987,7 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string
 	modeGlobal := configModeFromConfigDetails(config, "global", state.Settings.ExternalProxyEndpoints, appProxyActive(state.Settings))
 	m.stateMu.Lock()
 	m.runningDirectDNS = dnsPlan.Direct.Server
-	m.runningDNSFallback = dnsPlan.requestFallback(state.Settings)
+	m.runningDNSBackup = dnsPlan.requestBackup(state.Settings)
 	m.cachedConfigModes = map[string]ConfigMode{"rule": modeRule, "global": modeGlobal}
 	if clashMode(state.Settings.Mode) == "global" {
 		m.cachedConfigMode = modeGlobal
@@ -1940,7 +1996,11 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, directDNS string
 	}
 	m.cachedTunActive = hasTunInbound(config)
 	m.hasCachedConfigMode = true
+	backup := m.runningDNSBackup
 	m.stateMu.Unlock()
+	if backup != "" {
+		m.logger.Info("TUN 规则模式直连 DNS：主 %s，备 %s", dnsPlan.Direct.Server, backup)
+	}
 	m.logger.Info("sing-box 已启动，本地混合代理端口：%d", state.Settings.MixedPort)
 	return nil
 }
@@ -1958,14 +2018,22 @@ func (m *SingBoxManager) StopWithoutSystemProxyCleanup() error {
 }
 
 func (m *SingBoxManager) Restart(state PersistState, cleanupTun bool) error {
-	return m.restartWithDNS(state, cleanupTun, "")
+	return m.restartWithDNS(state, cleanupTun, autoDNSPlan{})
 }
 
-func (m *SingBoxManager) restartWithDNS(state PersistState, cleanupTun bool, directDNS string) error {
+func (m *SingBoxManager) restartWithDNS(state PersistState, cleanupTun bool, directDNS autoDNSPlan) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	previousDNS := m.RunningDirectDNS()
+	previousDNS := m.runningDNSPlan()
 	normalizeSettings(&state.Settings)
+	pinned := directDNS.Direct.Server != ""
+	if !pinned && previousDNS.Direct.Server != "" {
+		var err error
+		directDNS, err = m.startupDNSPlan(state)
+		if err != nil {
+			return err
+		}
+	}
 	if effectiveTun(state.Settings) {
 		cleanupTun = true
 	}
@@ -1984,7 +2052,7 @@ func (m *SingBoxManager) restartWithDNS(state PersistState, cleanupTun bool, dir
 		return err
 	}
 	err := m.startWithTunRetryLocked(state, directDNS)
-	if err == nil || directDNS == "" || previousDNS == "" || previousDNS == directDNS || errors.Is(err, errTunNotReady) {
+	if err == nil || !pinned || previousDNS.Direct.Server == "" || previousDNS.Direct.Server == directDNS.Direct.Server || errors.Is(err, errTunNotReady) {
 		return err
 	}
 	if restoreErr := m.startLocked(state, previousDNS); restoreErr != nil {
@@ -2208,7 +2276,7 @@ func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, wa
 	m.tunActive = false
 	m.stateMu.Lock()
 	m.runningDirectDNS = ""
-	m.runningDNSFallback = false
+	m.runningDNSBackup = ""
 	m.stateMu.Unlock()
 	if m.cancel != nil {
 		defer close(m.cancel)
@@ -2754,7 +2822,7 @@ func (m *SingBoxManager) watchExit(cmd *exec.Cmd, done chan<- error) {
 		m.stateMu.Lock()
 		m.cmd = nil
 		m.runningDirectDNS = ""
-		m.runningDNSFallback = false
+		m.runningDNSBackup = ""
 		m.hasCachedConfigMode = false
 		m.cachedConfigMode = ConfigMode{}
 		m.cachedConfigModes = nil
@@ -4775,6 +4843,7 @@ func validateProxyMapSettings(settings Settings, nodeCount int) error {
 func defaultAutoDNSPlan() autoDNSPlan {
 	return autoDNSPlan{
 		Direct:       dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]},
+		BackupServer: directDNSFallbackCandidates[1],
 		Remote:       remoteDNSCandidates[0],
 		DirectSource: "default",
 	}
@@ -4819,8 +4888,11 @@ func (plan autoDNSPlan) dialResolver() map[string]interface{} {
 	return resolver
 }
 
-func (plan autoDNSPlan) requestFallback(settings Settings) bool {
-	return effectiveTun(settings) && !plan.legacyDNS && plan.Direct.Type == "udp"
+func (plan autoDNSPlan) requestBackup(settings Settings) string {
+	if !effectiveTun(settings) || plan.legacyDNS || plan.Direct.Type != "udp" || plan.BackupServer == plan.Direct.Server {
+		return ""
+	}
+	return plan.BackupServer
 }
 
 func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSPlan, includeRemoteRuleSets bool, nodes []Node, selected Node) map[string]interface{} {
@@ -5059,25 +5131,21 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	}
 
 	// 只给明确命中国内公网规则的 TUN 查询增加备用解析；自定义直连与内网域名保留在 direct-dns 不外发。
-	fallback := dnsPlan.requestFallback(settings)
-	if fallback {
-		backup := directDNSFallbackCandidates[0]
-		if backup == dnsPlan.Direct.Server {
-			backup = directDNSFallbackCandidates[1]
-		}
-		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": "udp", "server": backup})
+	fallback := dnsPlan.requestBackup(settings)
+	if fallback != "" {
+		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": "udp", "server": fallback})
 	}
 	addDomesticDNS := func(key string, value interface{}) {
 		rule := map[string]interface{}{key: value, "clash_mode": "rule", "action": "route", "server": "direct-dns"}
 		if !dnsPlan.legacyDNS {
 			rule["timeout"] = "2500ms"
 		}
-		if fallback {
+		if fallback != "" {
 			primary := maps.Clone(rule)
 			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A", "AAAA"}
-			primary["action"], primary["timeout"] = "evaluate", "1200ms"
+			primary["action"], primary["timeout"] = "evaluate", "800ms"
 			backup := maps.Clone(primary)
-			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "2s"
+			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "1s"
 			dnsRules = append(dnsRules, primary, map[string]interface{}{"match_response": true, "action": "respond"}, backup)
 		}
 		dnsRules = append(dnsRules, rule)

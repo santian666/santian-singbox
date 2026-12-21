@@ -39,9 +39,9 @@ func TestChooseDirectDNS(t *testing.T) {
 		}
 		return 0, false
 	}
-	srv, src := chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe1, 500*time.Millisecond)
-	if srv != "192.168.1.1" || src != "physical" {
-		t.Fatalf("primary 可用但较慢时，必须优先选 primary (physical)，实际: %s, %s", srv, src)
+	srv, src, backup := chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe1, 500*time.Millisecond)
+	if srv != "192.168.1.1" || src != "physical" || backup != "10.0.0.1" {
+		t.Fatalf("主地址优先网卡，备用应为其他可用地址中最快的，实际: %s, %s, %s", srv, src, backup)
 	}
 
 	// 2.2 primary 全部不可用、secondary 可用 → 选 secondary，source 为 physical-secondary
@@ -56,7 +56,7 @@ func TestChooseDirectDNS(t *testing.T) {
 		}
 		return 0, false
 	}
-	srv, src = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1", "10.0.0.2"}, fallbacks, probe2, 500*time.Millisecond)
+	srv, src, _ = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1", "10.0.0.2"}, fallbacks, probe2, 500*time.Millisecond)
 	if srv != "10.0.0.2" || src != "physical-secondary" {
 		t.Fatalf("primary 不可用时应选 secondary 中最快的，实际: %s, %s", srv, src)
 	}
@@ -73,18 +73,18 @@ func TestChooseDirectDNS(t *testing.T) {
 		}
 		return 0, false
 	}
-	srv, src = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe3, 500*time.Millisecond)
-	if srv != "119.29.29.29" || src != "fallback" {
+	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe3, 500*time.Millisecond)
+	if srv != "119.29.29.29" || src != "fallback" || backup != "1.1.1.1" {
 		t.Fatalf("网卡全部不可用时应选 fallback 中最快的，实际: %s, %s", srv, src)
 	}
 
-	// 2.4 全部不可用 → fallbacks[0]，source 为 default
+	// 2.4 全部不可用，不能把未验证的地址当成主备。
 	probeFail := func(server string) (time.Duration, bool) {
 		return 0, false
 	}
-	srv, src = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probeFail, 500*time.Millisecond)
-	if srv != "223.5.5.5" || src != "default" {
-		t.Fatalf("全部不可用时应返回 fallbacks[0] 且 source 为 default，实际: %s, %s", srv, src)
+	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probeFail, 500*time.Millisecond)
+	if srv != "" || src != "unavailable" || backup != "" {
+		t.Fatalf("全部不可用时不能返回默认地址，实际: %s, %s, %s", srv, src, backup)
 	}
 
 	// 2.5 同一地址同时出现在 primary、secondary 和 fallbacks 中 → probe 只被调用一次
@@ -127,7 +127,7 @@ func TestDirectDNSCache(t *testing.T) {
 	fallbacks := []string{"223.5.5.5"}
 
 	// 第一次调用：应触发 probe
-	srv1, src1 := resolveDirectDNSWithConfig(
+	srv1, src1, backup1 := resolveDirectDNSWithConfig(
 		func() time.Time { return currentTime },
 		func() uint32 { return currentIfIndex },
 		mockDetectDNS,
@@ -135,7 +135,7 @@ func TestDirectDNSCache(t *testing.T) {
 		fallbacks,
 		500*time.Millisecond,
 	)
-	if srv1 != "192.168.1.1" || src1 != "physical" {
+	if srv1 != "192.168.1.1" || src1 != "physical" || backup1 != "223.5.5.5" {
 		t.Fatalf("第一次调用解析结果异常: %s, %s", srv1, src1)
 	}
 	if count := atomic.LoadInt32(&probeCount); count != 2 { // 192.168.1.1 + 223.5.5.5 (并发探测)
@@ -144,7 +144,7 @@ func TestDirectDNSCache(t *testing.T) {
 
 	// 第二次调用（同一 ifIndex，30 秒后，仍在 60 秒有效期内）：不应触发 probe
 	currentTime = currentTime.Add(30 * time.Second)
-	srv2, src2 := resolveDirectDNSWithConfig(
+	srv2, src2, backup2 := resolveDirectDNSWithConfig(
 		func() time.Time { return currentTime },
 		func() uint32 { return currentIfIndex },
 		mockDetectDNS,
@@ -152,7 +152,7 @@ func TestDirectDNSCache(t *testing.T) {
 		fallbacks,
 		500*time.Millisecond,
 	)
-	if srv2 != srv1 || src2 != src1 {
+	if srv2 != srv1 || src2 != src1 || backup2 != backup1 {
 		t.Fatalf("缓存命中时结果应与第一次一致: %s, %s", srv2, src2)
 	}
 	if count := atomic.LoadInt32(&probeCount); count != 2 {
@@ -161,7 +161,7 @@ func TestDirectDNSCache(t *testing.T) {
 
 	// 第三次调用（时间不变，但 ifIndex 改变为 20）：网卡变化，应重新触发 probe
 	currentIfIndex = 20
-	srv3, src3 := resolveDirectDNSWithConfig(
+	srv3, src3, _ := resolveDirectDNSWithConfig(
 		func() time.Time { return currentTime },
 		func() uint32 { return currentIfIndex },
 		mockDetectDNS,
@@ -191,8 +191,43 @@ func TestDirectDNSCache(t *testing.T) {
 	}
 }
 
-// 4. R3 新增：全部探测失败 (default) 后，第二次调用会再次触发 probe（不写缓存）
-func TestDirectDNSCacheDefaultNotCached(t *testing.T) {
+func TestDirectDNSStartupPlan(t *testing.T) {
+	logger := NewLogger(filepath.Join(t.TempDir(), "dns.log"))
+	defer logger.Close()
+	m := &SingBoxManager{logger: logger}
+	state := PersistState{Settings: Settings{Tun: true, Mode: "rule"}}
+	original := resolveDirectDNSPlanFunc
+	defer func() { resolveDirectDNSPlanFunc = original }()
+	calls := 0
+	resolveDirectDNSPlanFunc = func(*Logger) autoDNSPlan {
+		calls++
+		if calls == 2 {
+			plan := defaultAutoDNSPlan()
+			plan.Direct.Server, plan.BackupServer = "192.168.1.1", "9.9.9.9"
+			return plan
+		}
+		return autoDNSPlan{DirectSource: "unavailable"}
+	}
+	plan, err := m.startupDNSPlan(state)
+	if err != nil || calls != 2 || plan.Direct.Server != "192.168.1.1" || plan.BackupServer != "9.9.9.9" {
+		t.Fatalf("交接后未采用复测结果：%+v，%v", plan, err)
+	}
+	if _, err := m.startupDNSPlan(state); err == nil || calls != 4 {
+		t.Fatal("两轮失败后不能使用默认地址接管 TUN")
+	}
+	m.runningDirectDNS, m.runningDNSBackup = plan.Direct.Server, plan.BackupServer
+	m.hasCachedConfigMode = true
+	if _, err := m.startupDNSPlan(state); err == nil {
+		t.Fatal("不能用系统代理的未验证地址接管 TUN")
+	}
+	m.cachedTunActive = true
+	if retained, err := m.startupDNSPlan(state); err != nil || retained.Direct != plan.Direct || retained.BackupServer != plan.BackupServer {
+		t.Fatalf("重启时应保留原有主备：%+v，%v", retained, err)
+	}
+}
+
+// 全部探测失败后不写入缓存。
+func TestDirectDNSCacheUnavailableNotCached(t *testing.T) {
 	directDNSCacheMu.Lock()
 	directDNSCache = directDNSCacheEntry{}
 	directDNSCacheMu.Unlock()
@@ -210,8 +245,7 @@ func TestDirectDNSCacheDefaultNotCached(t *testing.T) {
 	}
 	fallbacks := []string{"223.5.5.5"}
 
-	// 第一次调用全部失败，返回 default
-	srv1, src1 := resolveDirectDNSWithConfig(
+	srv1, src1, _ := resolveDirectDNSWithConfig(
 		func() time.Time { return currentTime },
 		func() uint32 { return currentIfIndex },
 		mockDetectDNS,
@@ -219,17 +253,17 @@ func TestDirectDNSCacheDefaultNotCached(t *testing.T) {
 		fallbacks,
 		200*time.Millisecond,
 	)
-	if srv1 != "223.5.5.5" || src1 != "default" {
-		t.Fatalf("全失败时应返回 default，实际: %s, %s", srv1, src1)
+	if srv1 != "" || src1 != "unavailable" {
+		t.Fatalf("全失败时应标记不可用，实际: %s, %s", srv1, src1)
 	}
 	count1 := atomic.LoadInt32(&probeCount)
 	if count1 == 0 {
 		t.Fatal("第一次调用应当执行探测")
 	}
 
-	// 第二次调用（同一 ifIndex，仅过去 5 秒）：由于 default 不缓存，必须再次触发 probe
+	// 同一网卡仅过去 5 秒也必须再次探测。
 	currentTime = currentTime.Add(5 * time.Second)
-	srv2, src2 := resolveDirectDNSWithConfig(
+	srv2, src2, _ := resolveDirectDNSWithConfig(
 		func() time.Time { return currentTime },
 		func() uint32 { return currentIfIndex },
 		mockDetectDNS,
@@ -237,12 +271,12 @@ func TestDirectDNSCacheDefaultNotCached(t *testing.T) {
 		fallbacks,
 		200*time.Millisecond,
 	)
-	if srv2 != "223.5.5.5" || src2 != "default" {
-		t.Fatalf("第二次调用依然返回 default，实际: %s, %s", srv2, src2)
+	if srv2 != "" || src2 != "unavailable" {
+		t.Fatalf("第二次调用依然不可用，实际: %s, %s", srv2, src2)
 	}
 	count2 := atomic.LoadInt32(&probeCount)
 	if count2 <= count1 {
-		t.Fatalf("default 结果不应写入缓存，第二次调用必须重新触发探测 (count1=%d, count2=%d)", count1, count2)
+		t.Fatalf("失败结果不应写入缓存，第二次调用必须重新触发探测 (count1=%d, count2=%d)", count1, count2)
 	}
 }
 
@@ -262,7 +296,7 @@ func TestChooseDirectDNSTimeoutEnforced(t *testing.T) {
 	// 设置超时为 100ms
 	timeout := 100 * time.Millisecond
 	start := time.Now()
-	srv, src := chooseDirectDNS(
+	srv, src, backup := chooseDirectDNS(
 		[]string{"1.1.1.1"}, // 卡住的 primary
 		nil,
 		[]string{"223.5.5.5"}, // 可用的 fallback
@@ -276,7 +310,7 @@ func TestChooseDirectDNSTimeoutEnforced(t *testing.T) {
 		t.Fatalf("探测超时未生效，耗时过长: %v (设定超时: %v)", elapsed, timeout)
 	}
 	// primary 卡住未在 100ms 内返回，结果应落入 fallback
-	if srv != "223.5.5.5" || src != "fallback" {
+	if srv != "223.5.5.5" || src != "fallback" || backup != "" {
 		t.Fatalf("超时后未及时返回的 primary 应被放弃并降级到 fallback，实际: %s, %s", srv, src)
 	}
 }
@@ -406,7 +440,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "10.0.0.1", "physical"
 			},
-			restart: func(server string) error {
+			restart: func(server, _ string) error {
 				if server != "10.0.0.1" {
 					t.Fatalf("未采用本轮选定的 DNS：%s", server)
 				}
@@ -453,7 +487,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "119.29.29.29", "fallback"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -492,7 +526,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "223.5.5.5", "default"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -525,7 +559,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			resolvePlan: func() (string, string) {
 				return "10.0.0.1", "physical"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -560,7 +594,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "10.0.0.1", "physical"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -623,7 +657,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				n := atomic.AddInt32(&resolveCount, 1)
 				return fmt.Sprintf("10.0.0.%d", n), "physical"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -661,7 +695,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&resolveCount, 1)
 				return "10.0.0.1", "physical"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
@@ -699,7 +733,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				next++
 				return fmt.Sprintf("10.0.0.%d", next), "fallback"
 			},
-			restart: func(string) error {
+			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},

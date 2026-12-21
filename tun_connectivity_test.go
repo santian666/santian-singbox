@@ -123,6 +123,20 @@ func TestTunProbeRequiresRealDirectAnswer(t *testing.T) {
 }
 
 func TestTunFallbackScope(t *testing.T) {
+	for _, backup := range []string{"", "223.5.5.5", "9.9.9.9"} {
+		plan := defaultAutoDNSPlan()
+		plan.BackupServer = backup
+		dns := buildDNSConfig(Settings{Tun: true, Mode: "rule"}, "proxy", plan, true, nil)
+		servers := dns["servers"].([]map[string]interface{})
+		if hasConfigItem(servers, "tag", "direct-backup") != (backup == "9.9.9.9") {
+			t.Fatalf("备用不存在或与主地址相同时不应生成备用配置：%s", backup)
+		}
+		for _, s := range servers {
+			if s["tag"] == "direct-backup" && s["server"] != backup {
+				t.Fatalf("备用 DNS 未使用实测地址：%v", s)
+			}
+		}
+	}
 	for _, tc := range []struct{ tun, legacy bool }{{true, false}, {true, true}, {false, false}} {
 		plan := defaultAutoDNSPlan()
 		plan.legacyDNS = tc.legacy
@@ -175,7 +189,8 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 				name := string(buf[13 : 13+int(buf[12])])
 				if backup {
 					backups.Add(1)
-				} else if name == "timeout" || name == "api" || name == "api100-eeft-gateway-quic-v6-lf" {
+				}
+				if name == "both" || (!backup && (name == "timeout" || name == "api" || name == "api100-eeft-gateway-quic-v6-lf")) {
 					continue
 				}
 				end := bytes.IndexByte(buf[12:n], 0) + 17
@@ -290,10 +305,15 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 	for i, host := range []string{"timeout.cn.", "api100-eeft-gateway-quic-v6-lf.feishu.cn.", "api.nrd.nie.163.com."} {
 		start := time.Now()
 		ips, err := resolver.LookupIP(ctx, "ip4", host)
-		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != int32(i+1) || time.Since(start) > 3*time.Second {
+		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != int32(i+1) || time.Since(start) > 1800*time.Millisecond {
 			t.Fatalf("%s 主 DNS 超时后未按时回退：%v %v，备用次数 %d", host, ips, err, backups.Load())
 		}
 		t.Logf("%s 主 DNS 无响应，备用解析耗时 %s", host, time.Since(start))
+	}
+	probe, stop := context.WithTimeout(ctx, 2300*time.Millisecond)
+	defer stop()
+	if ips, err := resolver.LookupIP(probe, "ip4", "both.cn."); err == nil || len(ips) != 0 || backups.Load() != 4 {
+		t.Fatalf("主备均超时不能返回其他出口的解析结果：%v，%v，备用次数 %d", ips, err, backups.Load())
 	}
 }
 

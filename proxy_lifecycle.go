@@ -263,7 +263,7 @@ func (a *App) recoverMissingTun(ctx context.Context, pid int, latest PersistStat
 	a.healthMu.Unlock()
 	a.logger.Info("TUN 连续异常，保留当前节点并重建入口：%s", tunReadyMessage(code))
 	a.cancelBackgroundChecks()
-	if err := a.manager.restartWithDNS(state, true, a.manager.RunningDirectDNS()); err != nil {
+	if err := a.manager.restartWithDNS(state, true, a.manager.runningDNSPlan()); err != nil {
 		a.logger.Error("TUN 自动恢复失败：%v", err)
 		a.enableTunKillSwitchIfConfigured(state.Settings)
 		a.setNetworkHealth("core_down", "TUN 自动恢复失败", err.Error(), true)
@@ -353,7 +353,7 @@ func (r proxyPathResult) title() string {
 	case r.selector != nil:
 		return "节点出站待复核"
 	case r.mixed != nil:
-		return "本地代理入口异常"
+		return "本地代理路径待复核"
 	case r.tunDNS != nil:
 		return "TUN DNS 异常"
 	}
@@ -369,7 +369,7 @@ func (r proxyPathResult) err() error {
 	case r.selector != nil:
 		return fmt.Errorf("本地代理可用，节点出站待复核：%w", errors.Join(r.selector, r.tunDNS))
 	case r.mixed != nil:
-		return fmt.Errorf("节点出站可用，本地代理入口异常：%w", errors.Join(r.mixed, r.tunDNS))
+		return fmt.Errorf("节点出站探测通过，经本地代理出网未通过：%w", errors.Join(r.mixed, r.tunDNS))
 	case r.tunDNS != nil:
 		return fmt.Errorf("代理出站可用，TUN DNS 异常：%w", r.tunDNS)
 	}
@@ -483,7 +483,7 @@ func probeTunHosts(ctx context.Context, lookup func(context.Context, string, str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 短时复核也要给备用域名留出查询时间，同时确保首个直连域名足以完成内核 1200ms 备用 DNS 回退。
+		// 为首个域名的主备解析预留 1.8 秒及调度余量，同时给第二个域名留出查询时间。
 		budget := timeout
 		if deadline, ok := ctx.Deadline(); ok && i+1 < len(hosts) {
 			remaining := time.Until(deadline)

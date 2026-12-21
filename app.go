@@ -358,8 +358,12 @@ func (a *App) restoreStartupState() {
 				break
 			}
 			if attempt < maxRestoreAttempts {
-				a.logger.Warn("重启后第 %d/%d 次恢复代理未就绪（%v），正在清理残留端口与虚拟网卡后自动重试...", attempt, maxRestoreAttempts, err)
-				a.cleanupStartupResiduals(settings, true, true)
+				if errors.Is(err, errTunDNSUnavailable) {
+					a.logger.Warn("重启后第 %d/%d 次直连 DNS 未就绪，等待网络恢复后重试", attempt, maxRestoreAttempts)
+				} else {
+					a.logger.Warn("重启后第 %d/%d 次恢复代理未就绪（%v），正在清理残留端口与虚拟网卡后自动重试...", attempt, maxRestoreAttempts, err)
+					a.cleanupStartupResiduals(settings, true, true)
+				}
 				time.Sleep(900 * time.Millisecond)
 			}
 		}
@@ -2859,6 +2863,13 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 				a.enableTunKillSwitchIfConfigured(current)
 			}
 			if err := a.manager.Restart(state, cleanupTun); err != nil {
+				if errors.Is(err, errTunDNSUnavailable) && a.manager.Running() {
+					// 新模式预检失败，旧内核未停，不执行会再次重启的完整回滚。
+					a.syncRunningProtection(current)
+					restoreErr := a.store.UpdateSettings(current)
+					a.emitState()
+					return errors.Join(err, restoreErr)
+				}
 				a.logger.Error("设置已保存，但代理重启失败：%v", err)
 				return a.rollbackSettingsAfterApplyFailure(previousState, err)
 			}
@@ -3093,7 +3104,7 @@ func (a *App) recordTunStartFailureNoFallback(settings Settings, startErr error)
 	a.lastTunConnectivityCheck = time.Time{}
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
-	if a.logger != nil {
+	if a.logger != nil && !errors.Is(startErr, errTunDNSUnavailable) {
 		a.logger.Error("TUN 代理启动或出网异常，保持当前代理配置不自动回退直连，请切换可用节点：%v", startErr)
 	}
 }
@@ -3675,19 +3686,26 @@ func (a *App) startLocked() error {
 	if a.manager == nil {
 		return errors.New("内核管理器未初始化")
 	}
+	state := a.store.Snapshot()
+	if !stateHasSelectedNode(state) {
+		return errors.New("请先选择节点")
+	}
+	var plan autoDNSPlan
 	if a.manager.Running() {
+		var err error
+		plan, err = a.manager.startupDNSPlan(state)
+		if err != nil {
+			return err
+		}
 		a.logger.Info("检测到旧内核正在运行，先停止旧进程")
 		a.persistTraffic()
 		if err := a.manager.StopWithoutSystemProxyCleanup(); err != nil {
 			a.logger.Error("停止旧内核失败：%v", err)
+			a.setNetworkHealth("core_down", "代理内核重启失败"+leakLockTitleSuffix(state.Settings), fmt.Sprintf("停止旧内核失败：%v。请稍后重试。", err), true)
 			a.emitState()
 			return err
 		}
 		a.resetTrafficTracking()
-	}
-	state := a.store.Snapshot()
-	if !stateHasSelectedNode(state) {
-		return errors.New("请先选择节点")
 	}
 	if !shouldRunProxy(state.Settings) {
 		var restored bool
@@ -3722,10 +3740,14 @@ func (a *App) startLocked() error {
 		a.setNetworkHealth("core_down", "TUN 防护未就绪", err.Error(), true)
 		return err
 	}
-	if err := a.manager.Start(state); err != nil {
+	if err := a.manager.startWithDNS(state, plan); err != nil {
 		a.logger.Error("启动失败：%v", err)
 		a.protectAfterCoreFailure(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
+		if errors.Is(err, errTunDNSUnavailable) {
+			a.setNetworkHealth("core_down", "直连 DNS 未就绪"+leakLockTitleSuffix(state.Settings), err.Error(), true)
+			return err
+		}
 		msg := fmt.Sprintf("sing-box 启动失败：%v。请切换节点或检查配置后重试。", err)
 		if isFullLeakLockActive(state.Settings) {
 			msg = fmt.Sprintf("sing-box 启动失败：%v。已保持断网防漏锁定，请切换节点或检查配置后重试。", err)
@@ -4601,15 +4623,6 @@ func (a *App) Restart() (err error) {
 	}
 	a.logger.Info("开始自检并重启代理")
 	a.enableTunKillSwitchIfConfigured(settings)
-	if a.manager.Running() {
-		a.persistTraffic()
-		if err := a.manager.StopWithoutSystemProxyCleanup(); err != nil {
-			a.logger.Error("重启前停止旧内核失败：%v", err)
-			a.setNetworkHealth("core_down", "代理内核重启失败"+leakLockTitleSuffix(settings), fmt.Sprintf("停止旧内核失败：%v。请稍后重试。", err), true)
-			return err
-		}
-		a.resetTrafficTracking()
-	}
 	if err := a.startLocked(); err != nil {
 		a.logger.Error("自检重启代理失败：%v", err)
 		return err
@@ -5229,11 +5242,11 @@ func (a *App) getDirectDNSChecker() *directDNSHealthChecker {
 	return a.directDNSChecker
 }
 
-func (a *App) restartForDirectDNS(server string) error {
+func (a *App) restartForDirectDNS(server, backup string) error {
 	state := a.store.Snapshot()
 	normalizeSettings(&state.Settings)
 	a.persistTraffic()
-	err := a.manager.restartWithDNS(state, effectiveTun(state.Settings), server)
+	err := a.manager.restartWithDNS(state, effectiveTun(state.Settings), pinnedDNSPlan(server, backup))
 	if err != nil && !a.manager.Running() {
 		a.protectAfterCoreFailure(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)

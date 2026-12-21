@@ -22,7 +22,14 @@ func nodeServerHost(node Node) string {
 }
 
 func probeDirectUDPDNS(server string) (time.Duration, bool) {
-	return probeDirectDNSHost(server, "www.microsoft.com")
+	// 与 TUN 直连检查使用相同的 A 记录目标，单站异常不能否决整台解析器。
+	start := time.Now()
+	for _, host := range []string{"www.qq.com", "www.jd.com"} {
+		if _, ok := probeDNSAddress(server, host, "ip4", 500*time.Millisecond); ok {
+			return time.Since(start), true
+		}
+	}
+	return 0, false
 }
 
 func physicalDNSResolver(ip net.IP) *net.Resolver {
@@ -36,18 +43,22 @@ func physicalDNSResolver(ip net.IP) *net.Resolver {
 }
 
 func probeDirectDNSHost(server, host string) (time.Duration, bool) {
+	return probeDNSAddress(server, host, "ip", time.Second)
+}
+
+func probeDNSAddress(server, host, network string, timeout time.Duration) (time.Duration, bool) {
 	ip := net.ParseIP(server)
 	if ip == nil || host == "" || isIntranetOnlyDomain(host) {
 		return 0, false
 	}
 	start := time.Now()
 	resolver := physicalDNSResolver(ip)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ips, err := resolver.LookupIP(ctx, "ip", host+".")
+	ips, err := resolver.LookupIP(ctx, network, host+".")
 	if err == nil {
 		for _, addr := range ips {
-			if addr.IsGlobalUnicast() && !isTunSubnetIP(addr) {
+			if addr.IsGlobalUnicast() && !isTunSubnetIP(addr) && (network != "ip4" || !addr.IsPrivate()) {
 				return time.Since(start), true
 			}
 		}
@@ -76,6 +87,7 @@ type directDNSCacheEntry struct {
 	ifIndex   uint32
 	server    string
 	source    string
+	backup    string
 	expiresAt time.Time
 }
 
@@ -172,7 +184,7 @@ func chooseDirectDNS(
 	fallbacks []string,
 	probe func(server string) (time.Duration, bool),
 	totalTimeout time.Duration,
-) (server string, source string) {
+) (server, source, backup string) {
 	if totalTimeout <= 0 {
 		totalTimeout = 1200 * time.Millisecond
 	}
@@ -190,10 +202,7 @@ func chooseDirectDNS(
 	}
 
 	if len(allServers) == 0 {
-		if len(fallbacks) > 0 {
-			return fallbacks[0], "default"
-		}
-		return "223.5.5.5", "default"
+		return "", "unavailable", ""
 	}
 
 	type probeItem struct {
@@ -226,35 +235,28 @@ func chooseDirectDNS(
 		}
 	}
 
-	findBestIn := func(list []string) (string, bool) {
+	findBestIn := func(list []string) string {
 		var bestSrv string
-		var bestLat time.Duration = 1<<63 - 1
-		found := false
 		for _, s := range list {
-			if res, ok := results[s]; ok && res.ok {
-				if !found || res.latency < bestLat {
-					bestLat = res.latency
-					bestSrv = s
-					found = true
-				}
+			if res := results[s]; res.ok && s != server && (bestSrv == "" || res.latency < results[bestSrv].latency) {
+				bestSrv = s
 			}
 		}
-		return bestSrv, found
+		return bestSrv
 	}
 
-	if best, ok := findBestIn(primary); ok {
-		return best, "physical"
+	source = "physical"
+	server = findBestIn(primary)
+	if server == "" {
+		server, source = findBestIn(secondary), "physical-secondary"
 	}
-	if best, ok := findBestIn(secondary); ok {
-		return best, "physical-secondary"
+	if server == "" {
+		server, source = findBestIn(fallbacks), "fallback"
 	}
-	if best, ok := findBestIn(fallbacks); ok {
-		return best, "fallback"
+	if server == "" {
+		return "", "unavailable", ""
 	}
-	if len(fallbacks) > 0 {
-		return fallbacks[0], "default"
-	}
-	return "223.5.5.5", "default"
+	return server, source, findBestIn(allServers)
 }
 
 func resolveDirectDNSWithConfig(
@@ -264,15 +266,15 @@ func resolveDirectDNSWithConfig(
 	probe func(server string) (time.Duration, bool),
 	fallbacks []string,
 	totalTimeout time.Duration,
-) (string, string) {
+) (string, string, string) {
 	now := nowFunc()
 	currentIfIndex := getIfIndex()
 
 	directDNSCacheMu.Lock()
 	if directDNSCache.server != "" && directDNSCache.ifIndex == currentIfIndex && now.Before(directDNSCache.expiresAt) {
-		srv, src := directDNSCache.server, directDNSCache.source
+		entry := directDNSCache
 		directDNSCacheMu.Unlock()
-		return srv, src
+		return entry.server, entry.source, entry.backup
 	}
 	generation := directDNSGeneration
 	directDNSCacheMu.Unlock()
@@ -281,9 +283,9 @@ func resolveDirectDNSWithConfig(
 	if detectDNS != nil {
 		primary, secondary = detectDNS()
 	}
-	srv, src := chooseDirectDNS(primary, secondary, fallbacks, probe, totalTimeout)
+	srv, src, backup := chooseDirectDNS(primary, secondary, fallbacks, probe, totalTimeout)
 
-	if src != "default" {
+	if srv != "" {
 		directDNSCacheMu.Lock()
 		// 清理前发起的探测不能重新写入旧网络的 DNS。
 		if generation == directDNSGeneration {
@@ -291,24 +293,14 @@ func resolveDirectDNSWithConfig(
 				ifIndex:   currentIfIndex,
 				server:    srv,
 				source:    src,
+				backup:    backup,
 				expiresAt: now.Add(60 * time.Second),
 			}
 		}
 		directDNSCacheMu.Unlock()
 	}
 
-	return srv, src
-}
-
-func resolveDirectDNS(logger *Logger) (string, string) {
-	return resolveDirectDNSWithConfig(
-		timeNowFunc,
-		getDefaultRouteIfIndexFunc,
-		detectPhysicalDNSServersFunc,
-		probeDirectUDPDNSFunc,
-		directDNSFallbackCandidates,
-		1200*time.Millisecond,
-	)
+	return srv, src, backup
 }
 
 func detectPrivateIntranetDNS() string {
@@ -332,19 +324,18 @@ func detectPrivateIntranetDNS() string {
 }
 
 func resolveDirectDNSPlan(logger *Logger) autoDNSPlan {
-	server, source := resolveDirectDNS(logger)
-	sourceDesc := "默认"
+	server, source, backup := resolveDirectDNSWithConfig(
+		timeNowFunc, getDefaultRouteIfIndexFunc, detectPhysicalDNSServersFunc,
+		probeDirectUDPDNSFunc, directDNSFallbackCandidates, 1200*time.Millisecond,
+	)
+	sourceDesc := "公共候选测速"
 	switch source {
 	case "physical":
 		sourceDesc = "网卡"
 	case "physical-secondary":
 		sourceDesc = "其他网卡"
-	case "fallback":
-		sourceDesc = "公共候选测速"
-	case "default":
-		sourceDesc = "默认"
 	}
-	if logger != nil {
+	if logger != nil && server != "" {
 		logger.Info("直连 DNS：%s（来源：%s）", server, sourceDesc)
 	}
 	return autoDNSPlan{
@@ -354,6 +345,7 @@ func resolveDirectDNSPlan(logger *Logger) autoDNSPlan {
 		},
 		Remote:         remoteDNSCandidates[0],
 		DirectSource:   source,
+		BackupServer:   backup,
 		IntranetServer: detectPrivateIntranetDNS(),
 	}
 }
@@ -405,7 +397,7 @@ type directDNSHealthChecker struct {
 	probeHost       func(server, host string) (time.Duration, bool)
 	invalidateCache func()
 	resolvePlan     func() (server string, source string)
-	restart         func(server string) error
+	restart         func(server, backup string) error
 	app             *App
 	runningDNS      func() string
 	now             func() time.Time
@@ -572,7 +564,13 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		tunDNSOutage = a.recentTunDNSOutage()
 	}
 	probe := c.probeDNS
-	if domain != "" && c.probeHost != nil {
+	nodeOutage := outage && domain != "" && c.probeHost != nil
+	if nodeOutage {
+		settings, _ := c.app.store.settingsAndNodeName()
+		if !allowNodeDNSFallback(domain, settings) {
+			c.logNoRestartThrottled("节点属于受保护域名，不向备用 DNS 发送", time.Now())
+			return false
+		}
 		probe = func(server string) (time.Duration, bool) {
 			return c.probeHost(server, domain)
 		}
@@ -668,17 +666,29 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		return false
 	}
 
-	// 初筛期间可能已经恢复。请求级备用解析有效时，不因单点波动重启内核。
+	// 仅规则模式的公网查询可使用请求级备用；它不能代替节点引导解析。
+	var backup string
+	backupReachable := func() bool {
+		if backup == "" || backup == running || c.probeDNS == nil {
+			return false
+		}
+		_, ok := c.probeDNS(backup)
+		return ok
+	}
 	if a := c.app; a != nil {
 		outage = outage && a.recentOutage()
 		tunDNSOutage = tunDNSOutage && a.recentTunDNSOutage()
-		if !needStabilizeSleep && !outage && !tunDNSOutage {
+		if nodeOutage && !outage {
+			return false
+		}
+		if !outage {
 			s, _ := a.store.settingsAndNodeName()
 			normalizeSettings(&s)
-			a.manager.stateMu.RLock()
-			fallback := effectiveTun(s) && s.Mode == "rule" && a.manager.runningDNSFallback
-			a.manager.stateMu.RUnlock()
-			if fallback {
+			if effectiveTun(s) && s.Mode == "rule" {
+				backup = a.manager.runningDNSPlan().BackupServer
+			}
+			if backupReachable() {
+				c.logNoRestartThrottled("主解析无响应，备用 DNS 实测可用，保留现有连接", now)
 				return false
 			}
 		}
@@ -716,14 +726,13 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		c.invalidateCache()
 	}
 
-	var resolved string
-	var resolvedSource string
+	var resolved, resolvedSource, nextBackup string
 	if c.resolvePlan != nil {
 		resolved, resolvedSource = c.resolvePlan()
 	} else if c.probeDNS != nil {
 		primary, secondary := detectPhysicalDNSServersFunc()
-		resolved, resolvedSource = chooseDirectDNS(primary, secondary, directDNSFallbackCandidates, func(server string) (time.Duration, bool) {
-			if server == running {
+		resolved, resolvedSource, nextBackup = chooseDirectDNS(primary, secondary, directDNSFallbackCandidates, func(server string) (time.Duration, bool) {
+			if server == running || server == backup {
 				return 0, false
 			}
 			return c.probeDNS(server)
@@ -733,8 +742,8 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	action := decideDirectDNSAction(running, runningReachable, resolved, resolvedSource)
 	if action == directDNSKeep {
 		reason := "直连 DNS 保持不变"
-		if resolvedSource == "default" {
-			reason = "网络可能未连通，暂不切换"
+		if resolved == "" || resolvedSource == "default" {
+			reason = "没有通过验证的替代 DNS，保留当前内核"
 		} else if resolved == running {
 			reason = "新解析直连 DNS 与当前运行一致，暂不切换"
 		}
@@ -773,7 +782,6 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	c.mu.Unlock()
 
 	// 出网连续失败时，通用域名可解析并不能证明节点入口也可解析。
-	nodeOutage := outage && domain != "" && c.probeHost != nil
 	requireOutage := nodeOutage || !confirmedDNSOutage
 	// 复测不占操作锁，避免 DNS 超时阻塞手动停止或切换。
 	if a := c.app; a != nil {
@@ -781,17 +789,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 			return false
 		}
 		settings, _ := a.store.settingsAndNodeName()
-		// 仅在实际断流时向已选出的单个备用服务器复核公开节点域名。
-		// 普通巡检和仅 TUN DNS 异常仍使用通用域名，避免影响正常会话。
-		evalProbe := probe
-		if nodeOutage && !allowNodeDNSFallback(domain, settings) {
-			c.logNoRestartThrottled("节点属于受保护域名，不向备用 DNS 发送", now)
-			return false
-		}
-		if !nodeOutage && resolvedSource != "physical" && c.probeDNS != nil {
-			evalProbe = c.probeDNS
-		}
-		if _, ok := evalProbe(running); ok {
+		if _, ok := probe(running); ok {
 			c.logNoRestartThrottled("当前 DNS 已通过解析复核", now)
 			return false
 		}
@@ -802,15 +800,16 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 		if epoch != a.operationEpoch.Load() || (requireOutage && !a.recentOutage()) || a.isQuitting() {
 			return false
 		}
-		if _, ok := evalProbe(resolved); !ok {
+		if nodeOutage && !allowNodeDNSFallback(domain, settings) {
+			return false
+		}
+		if _, ok := probe(resolved); !ok {
 			c.logNoRestartThrottled("候选 DNS 未能解析验证目标", now)
 			return false
 		}
-		if nodeOutage {
-			if _, ok := probe(running); ok {
-				c.logNoRestartThrottled("原 DNS 已恢复节点解析，保留现有连接", now)
-				return false
-			}
+		if _, ok := probe(running); ok || backupReachable() {
+			c.logNoRestartThrottled("原解析路径已恢复，保留现有连接", now)
+			return false
 		}
 	}
 	if c.tryLockProxyOp != nil {
@@ -834,6 +833,9 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 			return false
 		}
 		id, host := a.store.selectedDNSHost()
+		if tunDNSOutage && !periodicThresholdReached && !force && !needStabilizeSleep && !outage && !a.recentTunDNSOutage() {
+			return false
+		}
 		if a.isQuitting() || (requireOutage && !a.recentOutage()) || epoch != a.operationEpoch.Load() || pid != a.manager.CurrentPID() ||
 			selected != id || domain != host || running != a.manager.RunningDirectDNS() {
 			return false
@@ -847,7 +849,7 @@ func (c *directDNSHealthChecker) CheckHealth() bool {
 	c.restartHistory = append(c.restartHistory, now)
 	c.mu.Unlock()
 	if c.restart != nil {
-		if err := c.restart(resolved); err != nil {
+		if err := c.restart(resolved, nextBackup); err != nil {
 			if c.logError != nil {
 				c.logError("直连 DNS 切换重启失败：%v", err)
 			}
