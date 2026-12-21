@@ -2206,7 +2206,7 @@ var ia = ln((an, sn) => {
         <div class="app-update-notes-title">更新说明</div>
         <div id="appUpdateNotes" class="app-update-notes">暂无详细更新说明</div>
         <div id="appUpdateProgressBox" class="app-update-progress-box hidden">
-          <div class="app-update-progress-status">
+          <div class="app-update-progress-status" role="status">
             <span id="appUpdateStatusText">正在准备更新...</span>
             <span id="appUpdatePercentText">0%</span>
           </div>
@@ -7211,9 +7211,16 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   }
   let appUpdateDismissedThisSession = false;
 
+  function appUpdateErrorText(err) {
+    return J(err)
+      .replace(/https?:\/\/[^\s"'<>]+/gi, "更新服务器")
+      .replace(/^(下载更新包失败[：:]\s*){2,}/, "下载更新包失败：")
+      .trim() || "更新失败，请稍后重试";
+  }
+
   function showAppUpdateDialog(info) {
     const dlg = c("appUpdateDialog");
-    if (!dlg) return;
+    if (!dlg || !dlg.classList.contains("hidden")) return;
     const verText = c("appUpdateVersionText");
     const notes = c("appUpdateNotes");
     const progressBox = c("appUpdateProgressBox");
@@ -7278,7 +7285,9 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
           btnCancel.classList.add("hidden");
         }
         if (btnClose) btnClose.disabled = true;
-        if (progressBox) progressBox.classList.remove("hidden");
+        if (progressBox) progressBox.classList.remove("hidden", "is-error");
+        if (progressBar) progressBar.style.width = "0%";
+        if (percentText) percentText.textContent = "0%";
         if (statusText) statusText.textContent = "正在连接并下载更新包...";
 
         try {
@@ -7293,7 +7302,11 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
           if (percentText) percentText.textContent = "100%";
           if (progressBar) progressBar.style.width = "100%";
         } catch (err) {
-          if (statusText) statusText.textContent = "更新失败: " + (err && err.message ? err.message : err);
+          if (progressBox) progressBox.classList.add("is-error");
+          if (statusText) {
+            statusText.textContent = appUpdateErrorText(err);
+            statusText.scrollTop = 0;
+          }
           if (btnCancel) {
             btnCancel.disabled = false;
             btnCancel.classList.remove("hidden");
@@ -7304,7 +7317,6 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
             btnConfirm.textContent = "重试";
           }
           if (btnClose) btnClose.disabled = false;
-          P("更新失败: " + (err && err.message ? err.message : err));
         }
       };
     }
@@ -7341,7 +7353,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       }
     } catch (err) {
       if (manual) {
-        P("检测软件更新失败: " + (err && err.message ? err.message : err));
+        P(appUpdateErrorText(err));
       }
     }
   }
@@ -7361,16 +7373,15 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       const progressBar = c("appUpdateProgressBar");
       const statusText = c("appUpdateStatusText");
       const percentText = c("appUpdatePercentText");
-      if (!progressBox) return;
+      if (!progressBox || progressBox.classList.contains("hidden") || progressBox.classList.contains("is-error")) return;
 
-      progressBox.classList.remove("hidden");
       const percent = Math.min(100, Math.max(0, Math.round((data && data.percent) || 0)));
       if (progressBar) progressBar.style.width = percent + "%";
       if (percentText) percentText.textContent = percent + "%";
 
       if (data && data.phase === "downloading") {
         const spd = data.speedString ? ` (${data.speedString})` : "";
-        if (statusText) statusText.textContent = `正在下载更新包 ${percent}%${spd}`;
+        if (statusText) statusText.textContent = `正在下载更新包${spd}`;
       } else if (data && data.phase === "extracting") {
         if (statusText) statusText.textContent = data.message || "下载完成，正在解压校验更新包...";
       } else if (data && data.phase === "applying") {

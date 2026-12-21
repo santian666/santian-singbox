@@ -141,6 +141,25 @@ func trustedUpdateRedirectCheck(req *http.Request, via []*http.Request) error {
 	return validateUpdateDownloadURL(req.URL.String())
 }
 
+// GitHub 重定向地址包含临时签名，错误提示和日志只保留失败原因。
+func updateRequestError(err error) error {
+	var reqErr *url.Error
+	if errors.As(err, &reqErr) {
+		if reqErr.Timeout() {
+			return errors.New("连接超时，请检查代理后重试")
+		}
+		err = reqErr.Err
+	}
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET):
+		return errors.New("连接中断，请重试")
+	case strings.Contains(err.Error(), "://"):
+		return errors.New("更新服务器请求失败，请稍后重试")
+	default:
+		return err
+	}
+}
+
 func parseExpectedSHA256Digest(digest string) (string, bool) {
 	trimmed := strings.ToLower(strings.TrimSpace(digest))
 	if trimmed == "" {
@@ -237,7 +256,7 @@ func (m *AppUpdateManager) CheckUpdate(proxyPort int) (*AppUpdateInfo, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("检查软件更新失败：%w", err)
+		return nil, fmt.Errorf("检查软件更新失败：%w", updateRequestError(err))
 	}
 	defer resp.Body.Close()
 
@@ -436,7 +455,7 @@ func downloadUpdateAsset(downloadURL string, destPath string, proxyPort int, exp
 
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("下载更新包失败：%w", err)
+			return updateRequestError(err)
 		}
 
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && attempt == 0 {
@@ -493,7 +512,7 @@ func downloadUpdateAsset(downloadURL string, destPath string, proxyPort int, exp
 		closeErr := out.Close()
 		_ = resp.Body.Close()
 		if copyErr != nil {
-			return copyErr
+			return updateRequestError(copyErr)
 		}
 		if closeErr != nil {
 			return closeErr
@@ -508,7 +527,7 @@ func downloadUpdateAsset(downloadURL string, destPath string, proxyPort int, exp
 		}
 		return nil
 	}
-	return errors.New("下载更新包失败：断点续传范围无效")
+	return errors.New("断点续传范围无效")
 }
 
 func extractZipArchive(zipPath, destDir string) error {
@@ -870,7 +889,7 @@ func (a *App) ApplyAppUpdate() (result *AppUpdateInfo, err error) {
 		_ = os.RemoveAll(stageDir)
 		_ = os.MkdirAll(stageDir, 0700)
 		if a.logger != nil {
-			a.logger.Info("开始下载软件更新包：%s", info.DownloadURL)
+			a.logger.Info("开始下载软件更新包：%s", info.LatestVersion)
 		}
 
 		onProgress := func(downloaded, total int64, speed string, percent float64) {

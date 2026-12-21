@@ -3455,6 +3455,11 @@ textarea {
   font-weight: 600;
 }
 
+.toast > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .toast-icon {
   width: 18px;
   height: 18px;
@@ -5309,6 +5314,8 @@ body[data-theme="dark"] .speedtest-metric-text {
 
 .app-update-card {
   width: min(322px, 100%);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
   padding: 14px 15px;
   border-radius: 10px;
   box-shadow: 0 20px 35px -8px rgba(15, 23, 42, 0.25), 0 0 1px rgba(15, 23, 42, 0.15);
@@ -5368,6 +5375,8 @@ body[data-theme="dark"] .app-update-version {
 .app-update-body {
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
   gap: 10px;
 }
 
@@ -5402,6 +5411,7 @@ body[data-theme="dark"] .app-update-notes {
 }
 
 .app-update-progress-box {
+  flex-shrink: 0;
   margin-top: 6px;
   padding: 10px 12px;
   background: #f1f5f9;
@@ -5416,6 +5426,8 @@ body[data-theme="dark"] .app-update-progress-box {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  line-height: 1.5;
   font-size: 12px;
   font-weight: 600;
   color: #1e293b;
@@ -5424,6 +5436,36 @@ body[data-theme="dark"] .app-update-progress-box {
 
 body[data-theme="dark"] .app-update-progress-status {
   color: #e2e8f0;
+}
+
+#appUpdateStatusText {
+  min-width: 0;
+  max-height: 6em;
+  overflow-y: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#appUpdatePercentText {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-update-progress-box.is-error .app-update-progress-status {
+  margin-bottom: 0;
+}
+
+.app-update-progress-box.is-error #appUpdateStatusText {
+  color: #b42318;
+}
+
+body[data-theme="dark"] .app-update-progress-box.is-error #appUpdateStatusText {
+  color: #fda29b;
+}
+
+.app-update-progress-box.is-error #appUpdatePercentText,
+.app-update-progress-box.is-error .app-update-progress-bar-bg {
+  display: none;
 }
 
 .app-update-progress-bar-bg {
