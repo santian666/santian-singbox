@@ -159,6 +159,56 @@ func TestTunFallbackScope(t *testing.T) {
 	}
 }
 
+func TestTunPublicDirectDNSFallbackDoesNotCoverProtectedDomains(t *testing.T) {
+	plan := defaultAutoDNSPlan()
+	plan.Direct = dnsProbeCandidate{Type: "udp", Server: "192.168.1.1"}
+	plan.BackupServer = "223.5.5.5"
+	settings := Settings{
+		Tun:           true,
+		Mode:          "rule",
+		DirectDomains: "custom.example.com\nnas.lan",
+	}
+	nodes := []Node{{ID: "node", Address: "entry.node.example", Port: 443}}
+	dns := buildDNSConfig(settings, "proxy", plan, false, nodes)
+	rules := dns["rules"].([]map[string]interface{})
+
+	hasPublicFallback := false
+	for _, rule := range rules {
+		if rule["action"] == "evaluate" && rule["server"] == "direct-dns" {
+			hasPublicFallback = true
+			if !stringSliceContains(configStringValues(rule["query_type"]), "A") ||
+				!stringSliceContains(configStringValues(rule["query_type"]), "AAAA") {
+				t.Fatalf("公网备用规则必须同时覆盖 A/AAAA：%v", rule)
+			}
+		}
+		if rule["action"] == "respond" && rule["match_response"] == true {
+			if !stringSliceContains(configStringValues(rule["response_rcode"]), "NOERROR") {
+				t.Fatalf("备用链只能在主 DNS 正常响应时结束：%v", rule)
+			}
+		}
+	}
+	if !hasPublicFallback {
+		t.Fatal("TUN 规则模式应生成公网直连 DNS 备用链")
+	}
+
+	assertNoBackupForDomain := func(domain string) {
+		t.Helper()
+		for _, rule := range rules {
+			if rule["server"] != "direct-backup" {
+				continue
+			}
+			for _, key := range []string{"domain", "domain_suffix"} {
+				if stringSliceContains(configStringValues(rule[key]), domain) {
+					t.Fatalf("%s 不应命中公共备用 DNS：%v", domain, rule)
+				}
+			}
+		}
+	}
+	assertNoBackupForDomain("custom.example.com")
+	assertNoBackupForDomain("nas.lan")
+	assertNoBackupForDomain("entry.node.example")
+}
+
 // 用本地 UDP 模拟主备 DNS，隔离内核不创建虚拟网卡、不设置系统代理。
 func TestTunDNSFallbackLocalCore(t *testing.T) {
 	const core = "./bin/sing-box.exe"
@@ -288,9 +338,10 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 			t.Fatalf("映射入口不应将 %s 转交公网解析：%v", host, err)
 		}
 	}
-	if _, err := resolver.LookupIP(ctx, "ip4", "missing.cn."); !errors.As(err, &dnsErr) || !dnsErr.IsNotFound || backups.Load() != 0 {
-		t.Fatalf("正常响应和 NXDOMAIN 不应查询备用 DNS：%v，备用次数 %d", err, backups.Load())
+	if ips, err := resolver.LookupIP(ctx, "ip4", "missing.cn."); err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != 1 {
+		t.Fatalf("公网直连域名的 NXDOMAIN 应继续查询备用 DNS：%v %v，备用次数 %d", ips, err, backups.Load())
 	}
+	protectedBackupCount := backups.Load()
 	if ips, err := resolver.LookupIP(ctx, "ip4", "timeout.proxy.cn."); err != nil || len(ips) != 1 || !isFakeIPv4(ips[0]) {
 		t.Fatalf("代理域名不应回退到直连 DNS：%v %v", ips, err)
 	}
@@ -298,21 +349,21 @@ func TestTunDNSFallbackLocalCore(t *testing.T) {
 		probe, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
 		_, err := resolver.LookupIP(probe, "ip4", host)
 		stop()
-		if err == nil || backups.Load() != 0 {
+		if err == nil || backups.Load() != protectedBackupCount {
 			t.Fatalf("自定义直连和局域网不应发送到备用 DNS：%s", host)
 		}
 	}
 	for i, host := range []string{"timeout.cn.", "api100-eeft-gateway-quic-v6-lf.feishu.cn.", "api.nrd.nie.163.com."} {
 		start := time.Now()
 		ips, err := resolver.LookupIP(ctx, "ip4", host)
-		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != int32(i+1) || time.Since(start) > 1800*time.Millisecond {
+		if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" || backups.Load() != int32(i+2) || time.Since(start) > 1800*time.Millisecond {
 			t.Fatalf("%s 主 DNS 超时后未按时回退：%v %v，备用次数 %d", host, ips, err, backups.Load())
 		}
 		t.Logf("%s 主 DNS 无响应，备用解析耗时 %s", host, time.Since(start))
 	}
 	probe, stop := context.WithTimeout(ctx, 2300*time.Millisecond)
 	defer stop()
-	if ips, err := resolver.LookupIP(probe, "ip4", "both.cn."); err == nil || len(ips) != 0 || backups.Load() != 4 {
+	if ips, err := resolver.LookupIP(probe, "ip4", "both.cn."); err == nil || len(ips) != 0 || backups.Load() != 5 {
 		t.Fatalf("主备均超时不能返回其他出口的解析结果：%v，%v，备用次数 %d", ips, err, backups.Load())
 	}
 }

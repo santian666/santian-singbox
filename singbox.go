@@ -5095,19 +5095,6 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		}
 	}
 
-	systemDirectDNSRule := map[string]interface{}{
-		"domain_suffix": []string{
-			"msftconnecttest.com", "msftncsi.com", "time.windows.com",
-		},
-		"clash_mode": "rule",
-		"action":     "route",
-		"server":     "direct-dns",
-	}
-	if !dnsPlan.legacyDNS {
-		systemDirectDNSRule["timeout"] = "2500ms"
-	}
-	dnsRules = append(dnsRules, systemDirectDNSRule)
-
 	if settings.FakeDNS {
 		fakeAIRule := map[string]interface{}{
 			"domain_suffix": append([]string(nil), aiAntiDetectProxyDomainSuffixes...),
@@ -5130,12 +5117,12 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		})
 	}
 
-	// 只给明确命中国内公网规则的 TUN 查询增加备用解析；自定义直连与内网域名保留在 direct-dns 不外发。
+	// 只给明确命中公网直连规则的 TUN 查询增加备用解析；自定义直连、内网和节点引导域名不外发。
 	fallback := dnsPlan.requestBackup(settings)
 	if fallback != "" {
 		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": "udp", "server": fallback})
 	}
-	addDomesticDNS := func(key string, value interface{}) {
+	addPublicDirectDNS := func(key string, value interface{}) {
 		rule := map[string]interface{}{key: value, "clash_mode": "rule", "action": "route", "server": "direct-dns"}
 		if !dnsPlan.legacyDNS {
 			rule["timeout"] = "2500ms"
@@ -5144,12 +5131,22 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			primary := maps.Clone(rule)
 			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A", "AAAA"}
 			primary["action"], primary["timeout"] = "evaluate", "800ms"
+			// 只有主 DNS 给出正常响应时才结束评估。NXDOMAIN、SERVFAIL
+			// 和超时必须继续走备用 DNS，避免路由器的错误结果截断备用链。
+			success := map[string]interface{}{
+				"inbound":        []string{"tun-in"},
+				"query_type":     []string{"A", "AAAA"},
+				"match_response": true,
+				"response_rcode": "NOERROR",
+				"action":         "respond",
+			}
 			backup := maps.Clone(primary)
 			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "1s"
-			dnsRules = append(dnsRules, primary, map[string]interface{}{"match_response": true, "action": "respond"}, backup)
+			dnsRules = append(dnsRules, primary, success, backup)
 		}
 		dnsRules = append(dnsRules, rule)
 	}
+	addPublicDirectDNS("domain_suffix", []string{"msftconnecttest.com", "msftncsi.com"})
 	if includeRemoteRuleSets {
 		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
 			if settings.FakeDNS {
@@ -5175,13 +5172,13 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 			} else {
 				dnsRules = append(dnsRules, map[string]interface{}{"rule_set": "loyalsoldier-proxy", "clash_mode": "rule", "action": "route", "server": "remote"})
 			}
-			addDomesticDNS("rule_set", "loyalsoldier-direct")
-			addDomesticDNS("rule_set", "loyalsoldier-china")
+			addPublicDirectDNS("rule_set", "loyalsoldier-direct")
+			addPublicDirectDNS("rule_set", "loyalsoldier-china")
 		}
 	}
 
-	addDomesticDNS("domain_suffix", []string{"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com"})
-	addDomesticDNS("domain_keyword", []string{
+	addPublicDirectDNS("domain_suffix", []string{"cn", "jd.com", "qq.com", "gtimg.com", "tenpay.com", "360buy.com"})
+	addPublicDirectDNS("domain_keyword", []string{
 		"baidu", "bilibili", "taobao", "tmall", "alicdn", "aliyun",
 		"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
 	})
