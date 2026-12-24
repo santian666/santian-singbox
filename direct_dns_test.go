@@ -25,13 +25,16 @@ func TestFilterDirectDNSServers(t *testing.T) {
 
 // 2. chooseDirectDNS 探测与优先级选择逻辑测试
 func TestChooseDirectDNS(t *testing.T) {
-	fallbacks := []string{"223.5.5.5", "119.29.29.29", "1.1.1.1"}
+	if !reflect.DeepEqual(directDNSFallbackCandidates, []string{"223.5.5.5", "119.29.29.29"}) {
+		t.Fatalf("候选池必须收敛为纯国内权威公共 DNS，实际: %v", directDNSFallbackCandidates)
+	}
+	fallbacks := []string{"223.5.5.5", "119.29.29.29"}
 
-	// 2.1 primary 可用但比 secondary 慢 → 仍然选 primary，source 为 physical
+	// 2.1 家庭宽带：公共 DNS 与光猫均可达（即使光猫缓存延迟更低）→ 优先国内公共 DNS 为主备，光猫留给 intranet-dns
 	latencies1 := map[string]time.Duration{
-		"192.168.1.1": 80 * time.Millisecond, // primary (较慢)
-		"10.0.0.1":    20 * time.Millisecond, // secondary (较快)
-		"223.5.5.5":   30 * time.Millisecond, // fallback
+		"192.168.1.1":  8 * time.Millisecond,  // primary 光猫
+		"223.5.5.5":    25 * time.Millisecond, // 国内公共 1
+		"119.29.29.29": 32 * time.Millisecond, // 国内公共 2
 	}
 	probe1 := func(server string) (time.Duration, bool) {
 		if lat, ok := latencies1[server]; ok {
@@ -40,15 +43,14 @@ func TestChooseDirectDNS(t *testing.T) {
 		return 0, false
 	}
 	srv, src, backup := chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe1, 500*time.Millisecond)
-	if srv != "192.168.1.1" || src != "physical" || backup != "10.0.0.1" {
-		t.Fatalf("主地址优先网卡，备用应为其他可用地址中最快的，实际: %s, %s, %s", srv, src, backup)
+	if srv != "223.5.5.5" || src != "public" || backup != "119.29.29.29" {
+		t.Fatalf("公网直连应优先选国内公共主备，实际: %s, %s, %s", srv, src, backup)
 	}
 
-	// 2.2 primary 全部不可用、secondary 可用 → 选 secondary，source 为 physical-secondary
+	// 2.2 企业防火墙封锁外网 UDP 53（公共 DNS 不可达）→ 自动回退到物理主网卡 primary
 	latencies2 := map[string]time.Duration{
-		"10.0.0.1":  50 * time.Millisecond,
-		"10.0.0.2":  20 * time.Millisecond,
-		"223.5.5.5": 10 * time.Millisecond,
+		"192.168.1.1": 35 * time.Millisecond,
+		"10.0.0.1":    15 * time.Millisecond,
 	}
 	probe2 := func(server string) (time.Duration, bool) {
 		if lat, ok := latencies2[server]; ok {
@@ -56,16 +58,15 @@ func TestChooseDirectDNS(t *testing.T) {
 		}
 		return 0, false
 	}
-	srv, src, _ = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1", "10.0.0.2"}, fallbacks, probe2, 500*time.Millisecond)
-	if srv != "10.0.0.2" || src != "physical-secondary" {
-		t.Fatalf("primary 不可用时应选 secondary 中最快的，实际: %s, %s", srv, src)
+	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe2, 500*time.Millisecond)
+	if srv != "192.168.1.1" || src != "physical" || backup != "10.0.0.1" {
+		t.Fatalf("公共 UDP 53 被封时应回退到网卡 primary，实际: %s, %s, %s", srv, src, backup)
 	}
 
-	// 2.3 primary 和 secondary 都不可用 → fallback 中最快的，source 为 fallback
+	// 2.3 公共 DNS 与 primary 均不可用、secondary 可用 → 选 secondary 中最快的，source 为 physical-secondary
 	latencies3 := map[string]time.Duration{
-		"223.5.5.5":    80 * time.Millisecond,
-		"119.29.29.29": 30 * time.Millisecond,
-		"1.1.1.1":      60 * time.Millisecond,
+		"10.0.0.1": 50 * time.Millisecond,
+		"10.0.0.2": 20 * time.Millisecond,
 	}
 	probe3 := func(server string) (time.Duration, bool) {
 		if lat, ok := latencies3[server]; ok {
@@ -73,37 +74,37 @@ func TestChooseDirectDNS(t *testing.T) {
 		}
 		return 0, false
 	}
-	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe3, 500*time.Millisecond)
-	if srv != "119.29.29.29" || src != "fallback" || backup != "1.1.1.1" {
-		t.Fatalf("网卡全部不可用时应选 fallback 中最快的，实际: %s, %s", srv, src)
+	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1", "10.0.0.2"}, fallbacks, probe3, 500*time.Millisecond)
+	if srv != "10.0.0.2" || src != "physical-secondary" || backup != "10.0.0.1" {
+		t.Fatalf("公共与 primary 均不可用时应选 secondary 中最快的，实际: %s, %s, %s", srv, src, backup)
 	}
 
-	// 2.4 全部不可用，不能把未验证的地址当成主备。
+	// 2.4 全部不可用，chooseDirectDNS 返回 unavailable（不写入 60s 缓存，由启动层无阻断兜底）
 	probeFail := func(server string) (time.Duration, bool) {
 		return 0, false
 	}
 	srv, src, backup = chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probeFail, 500*time.Millisecond)
 	if srv != "" || src != "unavailable" || backup != "" {
-		t.Fatalf("全部不可用时不能返回默认地址，实际: %s, %s, %s", srv, src, backup)
+		t.Fatalf("全部不可用时不能返回未验证地址，实际: %s, %s, %s", srv, src, backup)
 	}
 
 	// 2.5 同一地址同时出现在 primary、secondary 和 fallbacks 中 → probe 只被调用一次
 	var callCount int32
 	sharedProbe := func(server string) (time.Duration, bool) {
-		if server == "8.8.8.8" {
+		if server == "223.5.5.5" {
 			atomic.AddInt32(&callCount, 1)
 		}
 		return 20 * time.Millisecond, true
 	}
 	chooseDirectDNS(
-		[]string{"8.8.8.8"},
-		[]string{"8.8.8.8", "10.0.0.1"},
-		[]string{"8.8.8.8", "223.5.5.5"},
+		[]string{"223.5.5.5"},
+		[]string{"223.5.5.5", "10.0.0.1"},
+		[]string{"223.5.5.5", "119.29.29.29"},
 		sharedProbe,
 		500*time.Millisecond,
 	)
 	if count := atomic.LoadInt32(&callCount); count != 1 {
-		t.Fatalf("重复地址 8.8.8.8 的 probe 必须仅被调用 1 次，实际调用了 %d 次", count)
+		t.Fatalf("重复地址 223.5.5.5 的 probe 必须仅被调用 1 次，实际调用了 %d 次", count)
 	}
 }
 
@@ -135,8 +136,8 @@ func TestDirectDNSCache(t *testing.T) {
 		fallbacks,
 		500*time.Millisecond,
 	)
-	if srv1 != "192.168.1.1" || src1 != "physical" || backup1 != "223.5.5.5" {
-		t.Fatalf("第一次调用解析结果异常: %s, %s", srv1, src1)
+	if srv1 != "223.5.5.5" || src1 != "public" || backup1 != "192.168.1.1" {
+		t.Fatalf("第一次调用解析结果异常: %s, %s, %s", srv1, src1, backup1)
 	}
 	if count := atomic.LoadInt32(&probeCount); count != 2 { // 192.168.1.1 + 223.5.5.5 (并发探测)
 		t.Fatalf("第一次调用应执行 2 次探测 (primary + fallback)，实际: %d", count)
@@ -169,7 +170,7 @@ func TestDirectDNSCache(t *testing.T) {
 		fallbacks,
 		500*time.Millisecond,
 	)
-	if srv3 != "192.168.1.1" || src3 != "physical" {
+	if srv3 != "223.5.5.5" || src3 != "public" {
 		t.Fatalf("网卡变化后解析结果异常: %s, %s", srv3, src3)
 	}
 	if count := atomic.LoadInt32(&probeCount); count != 4 {
@@ -197,31 +198,35 @@ func TestDirectDNSStartupPlan(t *testing.T) {
 	m := &SingBoxManager{logger: logger}
 	state := PersistState{Settings: Settings{Tun: true, Mode: "rule"}}
 	original := resolveDirectDNSPlanFunc
-	defer func() { resolveDirectDNSPlanFunc = original }()
+	origDetect := detectPhysicalDNSServersFunc
+	detectPhysicalDNSServersFunc = func() ([]string, []string) { return []string{"192.168.1.1"}, nil }
+	defer func() {
+		resolveDirectDNSPlanFunc = original
+		detectPhysicalDNSServersFunc = origDetect
+	}()
 	calls := 0
 	resolveDirectDNSPlanFunc = func(*Logger) autoDNSPlan {
 		calls++
 		if calls == 2 {
 			plan := defaultAutoDNSPlan()
-			plan.Direct.Server, plan.BackupServer = "192.168.1.1", "9.9.9.9"
+			plan.Direct.Server, plan.BackupServer = "223.5.5.5", "119.29.29.29"
+			plan.DirectSource = "public"
 			return plan
 		}
 		return autoDNSPlan{DirectSource: "unavailable"}
 	}
 	plan, err := m.startupDNSPlan(state)
-	if err != nil || calls != 2 || plan.Direct.Server != "192.168.1.1" || plan.BackupServer != "9.9.9.9" {
-		t.Fatalf("交接后未采用复测结果：%+v，%v", plan, err)
+	if err != nil || calls != 2 || plan.Direct.Server != "223.5.5.5" || plan.BackupServer != "119.29.29.29" {
+		t.Fatalf("交接后未采用第二轮复测结果：%+v，%v", plan, err)
 	}
-	if _, err := m.startupDNSPlan(state); err == nil || calls != 4 {
-		t.Fatal("两轮失败后不能使用默认地址接管 TUN")
+	// 两轮探测瞬时全超时：绝不报错阻断 TUN 启动，自动降级至默认国内公共主备 + 物理私网 intranet-dns
+	fallback, err := m.startupDNSPlan(state)
+	if err != nil || calls != 4 || fallback.Direct.Server != "223.5.5.5" || fallback.BackupServer != "119.29.29.29" || fallback.IntranetServer != "192.168.1.1" {
+		t.Fatalf("两轮探测超时后应无阻断启用默认主备与私网通道，实际：%+v，err=%v", fallback, err)
 	}
-	m.runningDirectDNS, m.runningDNSBackup = plan.Direct.Server, plan.BackupServer
-	m.hasCachedConfigMode = true
-	if _, err := m.startupDNSPlan(state); err == nil {
-		t.Fatal("不能用系统代理的未验证地址接管 TUN")
-	}
-	m.cachedTunActive = true
-	if retained, err := m.startupDNSPlan(state); err != nil || retained.Direct != plan.Direct || retained.BackupServer != plan.BackupServer {
+	// 已有上次成功运行的解析计划时，重启遇瞬时超时应保留原有主备
+	m.runningDirectDNS, m.runningDNSBackup = "10.0.0.1", "10.0.0.2"
+	if retained, err := m.startupDNSPlan(state); err != nil || retained.Direct.Server != "10.0.0.1" || retained.BackupServer != "10.0.0.2" {
 		t.Fatalf("重启时应保留原有主备：%+v，%v", retained, err)
 	}
 }
@@ -309,9 +314,9 @@ func TestChooseDirectDNSTimeoutEnforced(t *testing.T) {
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("探测超时未生效，耗时过长: %v (设定超时: %v)", elapsed, timeout)
 	}
-	// primary 卡住未在 100ms 内返回，结果应落入 fallback
-	if srv != "223.5.5.5" || src != "fallback" || backup != "" {
-		t.Fatalf("超时后未及时返回的 primary 应被放弃并降级到 fallback，实际: %s, %s", srv, src)
+	// primary 卡住未在 100ms 内返回，结果应选出已响应的公共候选
+	if srv != "223.5.5.5" || src != "public" || backup != "" {
+		t.Fatalf("超时后未及时返回的节点不应阻塞，实际: %s, %s, %s", srv, src, backup)
 	}
 }
 
@@ -342,9 +347,12 @@ func TestDecideDirectDNSAction(t *testing.T) {
 		t.Fatalf("running 不可用且 source 为 physical-secondary 时必须为 Restart，实际: %v", act)
 	}
 
-	// 6.6 running 不可用且 source 为 fallback → Restart
-	if act := decideDirectDNSAction("192.168.1.1", false, "119.29.29.29", "fallback"); act != directDNSRestart {
-		t.Fatalf("running 不可用且 source 为 fallback 时必须为 Restart，实际: %v", act)
+	// 6.6 running 不可用且 source 为 public → Restart
+	if act := decideDirectDNSAction("192.168.1.1", false, "223.5.5.5", "public"); act != directDNSRestart {
+		t.Fatalf("running 不可用且 source 为 public 时必须为 Restart，实际: %v", act)
+	}
+	if act := decideDirectDNSAction("192.168.1.1", false, "", "unavailable"); act != directDNSKeep {
+		t.Fatalf("resolvedSource 为 unavailable 时必须为 Keep，实际: %v", act)
 	}
 
 	// 6.7 running 为空且 resolved 可用 → Restart
@@ -471,21 +479,20 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 		}
 	})
 
-	// 9.2 指纹不变，探测连续失败 2 次 → 不 resolve；连续失败 3 次 → resolve
-	t.Run("ProbeFailuresTriggerResolve", func(t *testing.T) {
+	// 9.2 指纹不变且未强制重选 → 纯事件驱动 0 发包、0 resolve、0 重启
+	t.Run("SteadyFingerprintZeroPeriodicProbes", func(t *testing.T) {
 		fp := networkFingerprint{IfIndex: 10, LocalIP: "192.168.1.10", DNS: "192.168.1.1"}
-		var resolveCount int32
-		var restartCount int32
+		var probeCount, resolveCount, restartCount int32
 
 		checker := &directDNSHealthChecker{
-			checkCycleInterval: 1,
-			getFingerprint:     func() networkFingerprint { return fp },
+			getFingerprint: func() networkFingerprint { return fp },
 			probeDNS: func(server string) (time.Duration, bool) {
+				atomic.AddInt32(&probeCount, 1)
 				return 0, false
 			},
 			resolvePlan: func() (string, string) {
 				atomic.AddInt32(&resolveCount, 1)
-				return "119.29.29.29", "fallback"
+				return "223.5.5.5", "public"
 			},
 			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
@@ -495,18 +502,13 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			now:        func() time.Time { return baseTime },
 		}
 
-		checker.CheckHealth()
-		checker.CheckHealth()
-		if atomic.LoadInt32(&resolveCount) != 0 {
-			t.Fatalf("连续失败 2 次不应触发 resolve，实际 resolveCount=%d", resolveCount)
+		for i := 0; i < 10; i++ {
+			if checker.CheckHealth() {
+				t.Fatal("稳定网络指纹下不应触发重启")
+			}
 		}
-
-		checker.CheckHealth()
-		if atomic.LoadInt32(&resolveCount) != 1 {
-			t.Fatalf("连续失败 3 次必须触发 resolve，实际 resolveCount=%d", resolveCount)
-		}
-		if atomic.LoadInt32(&restartCount) != 1 {
-			t.Fatalf("resolve 返回有效 fallback 应重启 1 次，实际 restartCount=%d", restartCount)
+		if atomic.LoadInt32(&probeCount) != 0 || atomic.LoadInt32(&resolveCount) != 0 || atomic.LoadInt32(&restartCount) != 0 {
+			t.Fatalf("稳定指纹未触发事件时必须 0 探测，实际 probe=%d resolve=%d restart=%d", probeCount, resolveCount, restartCount)
 		}
 	})
 
@@ -584,8 +586,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 		reachable := true
 
 		checker := &directDNSHealthChecker{
-			checkCycleInterval: 3,
-			getFingerprint:     func() networkFingerprint { return fp },
+			getFingerprint: func() networkFingerprint { return fp },
 			probeDNS: func(server string) (time.Duration, bool) {
 				atomic.AddInt32(&probeCount, 1)
 				return 10 * time.Millisecond, reachable
@@ -636,22 +637,17 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 		}
 	})
 
-	// 9.7 稳定网络模拟 1 小时：偶尔丢包、resolve 总能给出“更快”的地址 → 0 次 resolve、0 次重启
+	// 9.7 稳定网络模拟 1 小时：0 次探测、0 次 resolve、0 次重启
 	t.Run("StableNetworkOneHourZeroRestarts", func(t *testing.T) {
 		fp := networkFingerprint{IfIndex: 10, LocalIP: "192.168.1.10", DNS: "192.168.1.1"}
 		var resolveCount, restartCount, probeCount int32
 		currTime := baseTime
 
 		checker := &directDNSHealthChecker{
-			checkCycleInterval: 3,
-			getFingerprint:     func() networkFingerprint { return fp },
+			getFingerprint: func() networkFingerprint { return fp },
 			probeDNS: func(server string) (time.Duration, bool) {
-				n := atomic.AddInt32(&probeCount, 1)
-				// 每 5 次探测中有 2 次连续失败，但从不连续 3 次
-				if n%5 == 1 || n%5 == 2 {
-					return 0, false
-				}
-				return 30 * time.Millisecond, true
+				atomic.AddInt32(&probeCount, 1)
+				return 0, false
 			},
 			resolvePlan: func() (string, string) {
 				n := atomic.AddInt32(&resolveCount, 1)
@@ -661,17 +657,17 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 				atomic.AddInt32(&restartCount, 1)
 				return nil
 			},
-			runningDNS: func() string { return "192.168.1.1" },
+			runningDNS: func() string { return "223.5.5.5" },
 			now:        func() time.Time { return currTime },
 			sleep:      func(time.Duration) {},
 		}
 
-		for i := 0; i < 360; i++ {
+		for i := 0; i < 180; i++ {
 			checker.CheckHealth()
-			currTime = currTime.Add(10 * time.Second)
+			currTime = currTime.Add(20 * time.Second)
 		}
-		if atomic.LoadInt32(&probeCount) == 0 {
-			t.Fatalf("1 小时内应进行周期性探测")
+		if got := atomic.LoadInt32(&probeCount); got != 0 {
+			t.Fatalf("稳定网络 1 小时内事件驱动检查应 0 次发包，实际 %d 次", got)
 		}
 		if got := atomic.LoadInt32(&resolveCount); got != 0 {
 			t.Fatalf("稳定网络下不应触发 resolve，实际 %d 次", got)
@@ -715,10 +711,9 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 		}
 	})
 
-	// 9.9 1 小时内第 4 次需要重启 → 不重启并暂停；之后指纹变化 → 解除暂停
+	// 9.9 1 小时内频繁网络事件触发第 4 次需要重启 → 不重启并暂停；之后再次网络指纹变化 → 解除暂停
 	t.Run("HourlyRestartCapPausesUntilNetworkChange", func(t *testing.T) {
-		fp := networkFingerprint{IfIndex: 10, LocalIP: "192.168.1.10", DNS: "192.168.1.1"}
-		currentFP := fp
+		currentFP := networkFingerprint{IfIndex: 10, LocalIP: "192.168.1.10", DNS: "192.168.1.1"}
 		var restartCount int32
 		var errorLogs int32
 		currTime := baseTime
@@ -726,12 +721,11 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 		next := 0
 
 		checker := &directDNSHealthChecker{
-			checkCycleInterval: 1,
-			getFingerprint:     func() networkFingerprint { return currentFP },
-			probeDNS:           func(server string) (time.Duration, bool) { return 0, false },
+			getFingerprint: func() networkFingerprint { return currentFP },
+			probeDNS:       func(server string) (time.Duration, bool) { return 0, false },
 			resolvePlan: func() (string, string) {
 				next++
-				return fmt.Sprintf("10.0.0.%d", next), "fallback"
+				return fmt.Sprintf("10.0.0.%d", next), "public"
 			},
 			restart: func(string, string) error {
 				atomic.AddInt32(&restartCount, 1)
@@ -745,10 +739,14 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			},
 		}
 
-		checker.CheckHealth() // 记录指纹
-		for i := 0; i < 40; i++ {
+		checker.CheckHealth() // 记录初始指纹
+		for i := 1; i <= 5; i++ {
 			currTime = currTime.Add(30 * time.Second)
+			currentFP.LocalIP = fmt.Sprintf("192.168.1.%d", 10+i)
 			checker.CheckHealth()
+			if checker.AutoSwitchPaused() {
+				break
+			}
 		}
 		if got := atomic.LoadInt32(&restartCount); got != directDNSMaxRestartsPerHour {
 			t.Fatalf("1 小时内最多重启 %d 次，实际 %d 次", directDNSMaxRestartsPerHour, got)
@@ -760,8 +758,8 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			t.Fatalf("进入暂停时应记 1 条 Error 日志，实际 %d 条", got)
 		}
 
-		// 暂停期间继续检查不会重启
-		for i := 0; i < 10; i++ {
+		// 暂停期间无新事件不会重启
+		for i := 0; i < 5; i++ {
 			currTime = currTime.Add(30 * time.Second)
 			checker.CheckHealth()
 		}
@@ -769,7 +767,7 @@ func TestDirectDNSHealthCheckerScenarios(t *testing.T) {
 			t.Fatalf("暂停期间不应重启，实际累计 %d 次", got)
 		}
 
-		// 网络变化 → 解除暂停并允许再次切换
+		// 物理网卡变化 → 解除暂停并允许再次切换
 		currentFP = networkFingerprint{IfIndex: 20, LocalIP: "10.0.0.10", DNS: "10.0.0.1"}
 		currTime = currTime.Add(30 * time.Second)
 		checker.CheckHealth()

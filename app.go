@@ -75,6 +75,7 @@ type App struct {
 	proxyProbeWindowLen             int
 	proxyProbeWindowIndex           int
 	lastAutoFailover                time.Time
+	lastExternalHealthProbeAt       time.Time
 	netHealthMu                 sync.Mutex
 	netHealthStatus             string
 	netHealthTitle              string
@@ -101,6 +102,7 @@ type App struct {
 	trafficMu                   sync.Mutex
 	traffic                     trafficTrack
 	trafficSnapshot             TrafficSnapshot
+	lastActiveDownloadAt        time.Time
 	logEventMu                  sync.Mutex
 	pendingLogEvents            []LogMessage
 	iperfMu                     sync.Mutex
@@ -358,12 +360,8 @@ func (a *App) restoreStartupState() {
 				break
 			}
 			if attempt < maxRestoreAttempts {
-				if errors.Is(err, errTunDNSUnavailable) {
-					a.logger.Warn("重启后第 %d/%d 次直连 DNS 未就绪，等待网络恢复后重试", attempt, maxRestoreAttempts)
-				} else {
-					a.logger.Warn("重启后第 %d/%d 次恢复代理未就绪（%v），正在清理残留端口与虚拟网卡后自动重试...", attempt, maxRestoreAttempts, err)
-					a.cleanupStartupResiduals(settings, true, true)
-				}
+				a.logger.Warn("重启后第 %d/%d 次恢复代理未就绪（%v），正在清理残留端口与虚拟网卡后自动重试...", attempt, maxRestoreAttempts, err)
+				a.cleanupStartupResiduals(settings, true, true)
 				time.Sleep(900 * time.Millisecond)
 			}
 		}
@@ -975,6 +973,9 @@ func (a *App) recordTrafficDelta(selectedID string, selectedGroupID string, traf
 	}
 	a.traffic.UploadTotal = traffic.UploadTotal
 	a.traffic.DownloadTotal = traffic.DownloadTotal
+	if downloadDelta > 0 || traffic.DownloadRate > 0 {
+		a.lastActiveDownloadAt = time.Now()
+	}
 	return uploadDelta, downloadDelta
 }
 
@@ -1113,7 +1114,22 @@ func (a *App) currentTrafficSnapshot() TrafficSnapshot {
 func (a *App) setTrafficRates(traffic TrafficSnapshot) {
 	a.trafficMu.Lock()
 	a.trafficSnapshot = traffic
+	if traffic.DownloadRate > 0 {
+		a.lastActiveDownloadAt = time.Now()
+	}
 	a.trafficMu.Unlock()
+}
+
+func (a *App) hasRecentDownstreamTraffic(window time.Duration) bool {
+	if a == nil {
+		return false
+	}
+	a.trafficMu.Lock()
+	defer a.trafficMu.Unlock()
+	if a.trafficSnapshot.DownloadRate > 0 {
+		return true
+	}
+	return !a.lastActiveDownloadAt.IsZero() && time.Since(a.lastActiveDownloadAt) <= window
 }
 
 func (a *App) publishTrafficSnapshot(traffic TrafficSnapshot) {
@@ -1158,6 +1174,7 @@ func (a *App) resetTrafficTracking() {
 	a.trafficMu.Lock()
 	a.traffic = trafficTrack{}
 	a.trafficSnapshot = TrafficSnapshot{}
+	a.lastActiveDownloadAt = time.Time{}
 	a.trafficMu.Unlock()
 }
 
@@ -2863,13 +2880,6 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 				a.enableTunKillSwitchIfConfigured(current)
 			}
 			if err := a.manager.Restart(state, cleanupTun); err != nil {
-				if errors.Is(err, errTunDNSUnavailable) && a.manager.Running() {
-					// 新模式预检失败，旧内核未停，不执行会再次重启的完整回滚。
-					a.syncRunningProtection(current)
-					restoreErr := a.store.UpdateSettings(current)
-					a.emitState()
-					return errors.Join(err, restoreErr)
-				}
 				a.logger.Error("设置已保存，但代理重启失败：%v", err)
 				return a.rollbackSettingsAfterApplyFailure(previousState, err)
 			}
@@ -3104,7 +3114,7 @@ func (a *App) recordTunStartFailureNoFallback(settings Settings, startErr error)
 	a.lastTunConnectivityCheck = time.Time{}
 	a.resetProxyProbeHealthLocked()
 	a.healthMu.Unlock()
-	if a.logger != nil && !errors.Is(startErr, errTunDNSUnavailable) {
+	if a.logger != nil {
 		a.logger.Error("TUN 代理启动或出网异常，保持当前代理配置不自动回退直连，请切换可用节点：%v", startErr)
 	}
 }
@@ -3744,10 +3754,6 @@ func (a *App) startLocked() error {
 		a.logger.Error("启动失败：%v", err)
 		a.protectAfterCoreFailure(state.Settings)
 		a.recordTunStartFailureNoFallback(state.Settings, err)
-		if errors.Is(err, errTunDNSUnavailable) {
-			a.setNetworkHealth("core_down", "直连 DNS 未就绪"+leakLockTitleSuffix(state.Settings), err.Error(), true)
-			return err
-		}
 		msg := fmt.Sprintf("sing-box 启动失败：%v。请切换节点或检查配置后重试。", err)
 		if isFullLeakLockActive(state.Settings) {
 			msg = fmt.Sprintf("sing-box 启动失败：%v。已保持断网防漏锁定，请切换节点或检查配置后重试。", err)
@@ -3877,7 +3883,7 @@ func (a *App) Stop() (err error) {
 func (a *App) startProxyHealthWatcher() {
 	ctx := a.ctx
 	safeGo(a.logger, "代理健康检查", func() {
-		ticker := time.NewTicker(10 * time.Second)
+		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -4086,6 +4092,46 @@ func (a *App) ensureProxyHealth(reason string) {
 			a.proxyOpMu.Unlock()
 		}
 		return
+	}
+	if reason == "定时自检" {
+		// 1. 未开启自动故障切换时，常驻巡检仅执行纯本地零流量守护（进程、注册表、TUN 网卡路由、WFP 防护），绝不周期性打扰节点连接。
+		if !state.Settings.AutoFailover {
+			if a.lockProbeResult(ctx, pid, state.SelectedID) {
+				a.syncAlwaysOnWFPKillSwitch(state.Settings)
+				if a.hasRecentDownstreamTraffic(25 * time.Second) {
+					if curStatus, _, _, _ := a.currentNetworkHealth(); curStatus == "degraded" {
+						a.recordProxyProbeResult(state.Settings, true)
+						a.setNetworkHealth("verified", "出网正常", "", false)
+					}
+				}
+				a.proxyOpMu.Unlock()
+			}
+			return
+		}
+		// 2. 开启自动故障切换时，若近期已有真实下行代理流量，直接确认链路存活并跳过外网探测（“正在用的时候绝不添乱”）。
+		if a.hasRecentDownstreamTraffic(25 * time.Second) {
+			if a.lockProbeResult(ctx, pid, state.SelectedID) {
+				a.syncAlwaysOnWFPKillSwitch(state.Settings)
+				a.recordProxyProbeResult(state.Settings, true)
+				a.setNetworkHealth("verified", "出网正常", "", false)
+				a.proxyOpMu.Unlock()
+			}
+			return
+		}
+		// 3. 空闲状态下限制外网探测至少间隔 30 秒；已观察到失败分值时才允许按 20 秒节拍复核。
+		a.healthMu.Lock()
+		skipIdleProbe := a.proxyOutageStreak == 0 && !a.lastExternalHealthProbeAt.IsZero() && time.Since(a.lastExternalHealthProbeAt) < 30*time.Second
+		if !skipIdleProbe {
+			a.lastExternalHealthProbeAt = time.Now()
+		}
+		a.healthMu.Unlock()
+		if skipIdleProbe {
+			if a.lockProbeResult(ctx, pid, state.SelectedID) {
+				a.syncAlwaysOnWFPKillSwitch(state.Settings)
+				a.proxyOpMu.Unlock()
+			}
+			return
+		}
 	}
 	path := a.manager.probeProxyPath(ctx, state.Settings, 5*time.Second)
 	probeErr := path.err()
@@ -4775,6 +4821,20 @@ func (a *App) initialPathProbeRunning() bool {
 	return a.exitProbeCancel != nil
 }
 
+func isDomainMatchedByDirectSettings(host string, rawDirectDomains string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	domains, _ := parseDirectEntries(rawDirectDomains)
+	for _, d := range domains {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) verifyActiveExitIPAsync(nodeID string, node Node, settings Settings) {
 	mixedPort := settings.MixedPort
 	if a == nil || a.ctx == nil || a.manager == nil || mixedPort <= 0 {
@@ -4788,34 +4848,68 @@ func (a *App) verifyActiveExitIPAsync(nodeID string, node Node, settings Setting
 		if ctx.Err() != nil || !a.manager.Running() {
 			return
 		}
-		// 查询 IP 的网站可能命中直连规则，不能用作节点出网成功的依据。
-		path := a.manager.probeProxyPath(ctx, settings, 5*time.Second)
-		err := path.err()
-		a.proxyOpMu.Lock()
-		if !a.probeCurrent(ctx, pid, nodeID) {
-			a.proxyOpMu.Unlock()
-			return
-		}
-		status, _, _, _ := a.currentNetworkHealth()
-		if status == "checking" {
-			if err != nil {
-				a.setNetworkHealth("degraded", path.title(), err.Error(), false)
-				a.logger.Info("出网验证未通过：%v", err)
-			} else {
-				a.setNetworkHealth("verified", "出网正常", "", false)
+		client, clientErr := localMixedProxyHTTPClient(mixedPort, 5*time.Second)
+		var ip, country string
+		var traceOK bool
+
+		// 单路 Keep-Alive 快速通道：当 cp.cloudflare.com 未被用户自定义为直连时，
+		// 单次请求 https://cp.cloudflare.com/cdn-cgi/trace 即可同时验证本地入口、节点出网并拿到出口 IP 与国家，零并发冷握手撞车。
+		localEntryOK := true
+		if runtime.GOOS == "windows" && settings.SystemProxy {
+			if issue, sysErr := systemProxyConfigurationIssueForPort(mixedPort); sysErr != nil || issue != "" {
+				localEntryOK = false
 			}
 		}
-		a.proxyOpMu.Unlock()
-		if err != nil || ctx.Err() != nil {
-			return
+		if localEntryOK && settings.Tun {
+			if checkTunDNSFunc(ctx, false) != nil {
+				localEntryOK = false
+			}
 		}
-		client, err := localMixedProxyHTTPClient(mixedPort, 5*time.Second)
-		if err != nil {
-			return
+		if localEntryOK && clientErr == nil && !isDomainMatchedByDirectSettings("cp.cloudflare.com", settings.DirectDomains) {
+			if traceIP, traceCountry, traceErr := testCloudflareTraceGeoContext(ctx, client); traceErr == nil && strings.TrimSpace(traceIP) != "" && traceCountry != "" {
+				ip, country, traceOK = traceIP, traceCountry, true
+			}
 		}
-		defer client.CloseIdleConnections()
-		ip, country, err := testOutboundInfoContext(ctx, client)
-		if err != nil || strings.TrimSpace(ip) == "" || !a.lockProbeResult(ctx, pid, nodeID) {
+
+		if traceOK {
+			a.proxyOpMu.Lock()
+			if !a.probeCurrent(ctx, pid, nodeID) {
+				a.proxyOpMu.Unlock()
+				return
+			}
+			a.recordProxyProbeResult(settings, true)
+			if status, _, _, _ := a.currentNetworkHealth(); status == "checking" || status == "degraded" {
+				a.setNetworkHealth("verified", "出网正常", "", false)
+			}
+			a.proxyOpMu.Unlock()
+		} else {
+			path := a.manager.probeProxyPath(ctx, settings, 5*time.Second)
+			err := path.err()
+			a.proxyOpMu.Lock()
+			if !a.probeCurrent(ctx, pid, nodeID) {
+				a.proxyOpMu.Unlock()
+				return
+			}
+			status, _, _, _ := a.currentNetworkHealth()
+			if status == "checking" {
+				if err != nil {
+					a.setNetworkHealth("degraded", path.title(), err.Error(), false)
+					a.logger.Info("出网验证未通过：%v", err)
+				} else {
+					a.setNetworkHealth("verified", "出网正常", "", false)
+				}
+			}
+			a.proxyOpMu.Unlock()
+			if err != nil || ctx.Err() != nil || clientErr != nil {
+				return
+			}
+			ip, country, err = testOutboundInfoContext(ctx, client)
+			if err != nil || strings.TrimSpace(ip) == "" {
+				return
+			}
+		}
+
+		if !a.lockProbeResult(ctx, pid, nodeID) {
 			return
 		}
 		defer a.proxyOpMu.Unlock()

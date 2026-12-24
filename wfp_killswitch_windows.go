@@ -52,10 +52,11 @@ const (
 	wfpIPProtoUDP uint8 = 17
 
 	// Explicit FWP_UINT8 filter weights (WFP valid range: 0..15).
-	wfpWeightAllowPriority uint8 = 15 // Loopback, sing-box.exe, SanTian-Singbox.exe, TUN local IP
-	wfpWeightBlockDNSLeak  uint8 = 12 // Block non-TUN / non-core UDP & TCP port 53 (stops SMHNR / router DNS leak)
-	wfpWeightAllowLocalNet uint8 = 10 // Private LAN CIDRs, local multicast/broadcast, DHCP v4/v6
-	wfpWeightBlockCatchAll uint8 = 1  // Default catch-all outbound block
+	wfpWeightAllowPriority  uint8 = 15 // Loopback, sing-box.exe, SanTian-Singbox.exe, TUN local IP
+	wfpWeightBlockDNSLeak   uint8 = 12 // Block non-TUN / non-core UDP & TCP port 53, DoT 853, QUIC 443, STUN
+	wfpWeightAllowLocalNet  uint8 = 10 // Private LAN CIDRs, local multicast/broadcast, DHCP v4/v6
+	wfpWeightBlockNonTunUDP uint8 = 5  // TUN LeakGuard: block all non-TUN outbound public UDP (zero-scan WebRTC anti-leak)
+	wfpWeightBlockCatchAll  uint8 = 1  // Default catch-all outbound block (wfpModeTunFull)
 
 	wfpSublayerWeightMax uint16 = 0xffff
 
@@ -439,6 +440,9 @@ func wfpBrowserPaths(known []string) []string {
 	for _, proc := range processes {
 		add(proc.Path)
 	}
+	slices.SortFunc(paths, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
 	return paths
 }
 
@@ -596,12 +600,18 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 		wfpKS.mode == mode &&
 		strings.EqualFold(wfpKS.corePath, resolvedCore) &&
 		strings.EqualFold(wfpKS.appPath, resolvedApp)
-	if sameSession && time.Since(wfpKS.scannedAt) < 15*time.Second {
-		return nil
-	}
-	browsers := wfpBrowserPaths(wfpKS.browsers)
-	if sameSession && slices.Equal(browsers, wfpKS.browsers) {
-		wfpKS.scannedAt = time.Now()
+	var browsers []string
+	if mode == wfpModeSystemProxyGuard {
+		if sameSession && time.Since(wfpKS.scannedAt) < 30*time.Second {
+			return nil
+		}
+		browsers = wfpBrowserPaths(wfpKS.browsers)
+		if sameSession && slices.Equal(browsers, wfpKS.browsers) {
+			wfpKS.scannedAt = time.Now()
+			return nil
+		}
+	} else if sameSession {
+		// TUN 模式完全由内核静态规则（Weight 15/12/10/5/1）覆盖防 DNS/WebRTC 泄露，无需周期性扫描全系统浏览器进程。
 		return nil
 	}
 
@@ -683,7 +693,7 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	runtime.KeepAlive(subName)
 	runtime.KeepAlive(subDesc)
 
-	filterCount, err := installWFPProtectionFilters(backend, engine, sublayerKey, coreBlob, appBlob, mode, browsers)
+	filterCount, installedBrowsers, err := installWFPProtectionFilters(backend, engine, sublayerKey, coreBlob, appBlob, mode, browsers, logger)
 	if err != nil {
 		return err
 	}
@@ -712,7 +722,11 @@ func enableWFPProtection(mode wfpProtectionMode, logger *Logger, corePath string
 	}
 
 	if logger != nil {
-		logger.Info("【WFP 内核防泄露】已启用 %s（%d 条动态规则，%d 个浏览器路径）", mode.label(), filterCount, len(browsers))
+		if mode == wfpModeSystemProxyGuard {
+			logger.Info("【WFP 内核防泄露】已启用 %s（%d 条动态规则，%d 个浏览器路径）", mode.label(), filterCount, installedBrowsers)
+		} else {
+			logger.Info("【WFP 内核防泄露】已启用 %s（%d 条内核静态规则，纯内存零扫描运行）", mode.label(), filterCount)
+		}
 	}
 	return nil
 }
@@ -725,8 +739,10 @@ func installWFPProtectionFilters(
 	appBlob *wfpByteBlob,
 	mode wfpProtectionMode,
 	browsers []string,
-) (int, error) {
+	logger *Logger,
+) (int, int, error) {
 	count := 0
+	installedBrowsers := 0
 	addFilter := func(name string, layer windows.GUID, weight uint8, actionType uint32, conds []wfpFilterCondition0, keepAlive ...any) error {
 		namePtr, err := windows.UTF16PtrFromString(name)
 		if err != nil {
@@ -807,10 +823,10 @@ func installWFPProtectionFilters(
 		},
 	}
 	if err := addFilter("SanTian WFP Permit Loopback V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, loopbackCond); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 	if err := addFilter("SanTian WFP Permit Loopback V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, loopbackCond); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 
 	// 2. Weight 15: Core sing-box.exe (V4 & V6)
@@ -825,10 +841,10 @@ func installWFPProtectionFilters(
 		},
 	}
 	if err := addFilter("SanTian WFP Permit Core V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, coreCond, coreBlob); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 	if err := addFilter("SanTian WFP Permit Core V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, coreCond, coreBlob); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 
 	// 3. Weight 15: GUI SanTian-Singbox.exe (V4 & V6)
@@ -844,10 +860,10 @@ func installWFPProtectionFilters(
 			},
 		}
 		if err := addFilter("SanTian WFP Permit App V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, appCond, appBlob); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		if err := addFilter("SanTian WFP Permit App V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, appCond, appBlob); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 	}
 
@@ -858,7 +874,7 @@ func installWFPProtectionFilters(
 	if isTunMode {
 		tunV4, err := parseWFPV4AddrMask(wfpTunLocalIPv4)
 		if err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		tunV4Cond := []wfpFilterCondition0{
 			{
@@ -871,12 +887,12 @@ func installWFPProtectionFilters(
 			},
 		}
 		if err := addFilter("SanTian WFP Permit TUN Local V4", wfpLayerALEAuthConnectV4, wfpWeightAllowPriority, wfpActionPermit, tunV4Cond, &tunV4); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 
 		tunV6, err := parseWFPV6AddrMask(wfpTunLocalIPv6)
 		if err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		tunV6Cond := []wfpFilterCondition0{
 			{
@@ -889,7 +905,7 @@ func installWFPProtectionFilters(
 			},
 		}
 		if err := addFilter("SanTian WFP Permit TUN Local V6", wfpLayerALEAuthConnectV6, wfpWeightAllowPriority, wfpActionPermit, tunV6Cond, &tunV6); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 
 		// 5a. Weight 12: Anti-DNS-Leak Guard (blocks UDP/TCP port 53 outside TUN/Core/Loopback, even to LAN router 192.168.1.1:53 & fe80::1:53)
@@ -901,7 +917,7 @@ func installWFPProtectionFilters(
 			{"TCP", wfpIPProtoTCP},
 		} {
 			if err := addProtoPortBlock("SanTian WFP Block Non-TUN DNS", proto.name, proto.num, 53); err != nil {
-				return count, err
+				return count, installedBrowsers, err
 			}
 		}
 	}
@@ -918,28 +934,31 @@ func installWFPProtectionFilters(
 		{"TCP", wfpIPProtoTCP},
 	} {
 		if err := addProtoPortBlock("SanTian WFP Block Encrypted DNS", proto.name, proto.num, 853); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 	}
 	if err := addProtoPortBlock("SanTian WFP Block Direct QUIC", "UDP", wfpIPProtoUDP, 443); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 	for _, port := range webRTCSTUNBlockPorts {
 		stunPort := uint16(port)
 		prefix := fmt.Sprintf("SanTian WFP Block WebRTC STUN %d", stunPort)
 		if err := addProtoPortBlock(prefix, "UDP", wfpIPProtoUDP, stunPort); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		if err := addProtoPortBlock(prefix, "TCP", wfpIPProtoTCP, stunPort); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 	}
 
-	// 仅对已识别浏览器限制物理出口；回环、TUN 的放行权重更高，系统 DNS 服务不受此规则影响。
+	// 系统代理模式下按已识别浏览器限制直连 UDP；单个异常路径（如映射盘 Z:\ / 虚拟卷）无法解析设备标识时仅跳过该路径，绝不回滚事务或阻断启动。
 	for _, path := range browsers {
 		blob, err := backend.GetAppIDFromFileName(path)
 		if err != nil {
-			return count, fmt.Errorf("获取浏览器 %s 的防护标识失败：%w", filepath.Base(path), err)
+			if logger != nil {
+				logger.Warn("【WFP 内核防泄露】跳过无法解析设备标识的浏览器路径 %s：%v", filepath.Base(path), err)
+			}
+			continue
 		}
 		conds := []wfpFilterCondition0{
 			{fieldKey: wfpConditionALEAppID, matchType: wfpMatchEqual, conditionValue: wfpConditionValue0{typ: wfpDataTypeByteBlob, value: uintptr(unsafe.Pointer(blob))}},
@@ -953,19 +972,21 @@ func installWFPProtectionFilters(
 		}
 		backend.FreeMemory(&blob)
 		if err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
+		installedBrowsers++
 	}
 
-	if mode != wfpModeTunFull {
-		return count, nil
+	if !isTunMode {
+		return count, installedBrowsers, nil
 	}
 
 	// 6. Weight 10: Private LAN, link-local, local multicast/broadcast
+	// Note: Weight 12 non-TUN DNS/DoT/QUIC/STUN blocks take precedence over Weight 10, so LAN router :53 remains strictly blocked.
 	for _, cidr := range wfpLocalAllowedIPv4CIDRs {
 		v4Mask, err := parseWFPV4AddrMask(cidr)
 		if err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		cond := []wfpFilterCondition0{
 			{
@@ -978,13 +999,13 @@ func installWFPProtectionFilters(
 			},
 		}
 		if err := addFilter("SanTian WFP Permit LAN V4 "+cidr, wfpLayerALEAuthConnectV4, wfpWeightAllowLocalNet, wfpActionPermit, cond, &v4Mask); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 	}
 	for _, cidr := range wfpLocalAllowedIPv6CIDRs {
 		v6Mask, err := parseWFPV6AddrMask(cidr)
 		if err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 		cond := []wfpFilterCondition0{
 			{
@@ -997,7 +1018,7 @@ func installWFPProtectionFilters(
 			},
 		}
 		if err := addFilter("SanTian WFP Permit LAN V6 "+cidr, wfpLayerALEAuthConnectV6, wfpWeightAllowLocalNet, wfpActionPermit, cond, &v6Mask); err != nil {
-			return count, err
+			return count, installedBrowsers, err
 		}
 	}
 
@@ -1020,7 +1041,7 @@ func installWFPProtectionFilters(
 		},
 	}
 	if err := addFilter("SanTian WFP Permit DHCPv4", wfpLayerALEAuthConnectV4, wfpWeightAllowLocalNet, wfpActionPermit, dhcpV4Cond); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 
 	dhcpV6Cond := []wfpFilterCondition0{
@@ -1041,18 +1062,37 @@ func installWFPProtectionFilters(
 		},
 	}
 	if err := addFilter("SanTian WFP Permit DHCPv6", wfpLayerALEAuthConnectV6, wfpWeightAllowLocalNet, wfpActionPermit, dhcpV6Cond); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 
-	// 8. Weight 1 (Lowest): Catch-all hard BLOCK for any remaining outbound IPv4 & IPv6 traffic
+	if mode == wfpModeTunLeakGuard {
+		// 8a. Weight 5 (TUN 常驻防泄露模式)：静态阻断一切绕过 SanTian TUN (172.19.0.1 / fdfe:...) 直发公网 IP 的 UDP（1~65535 全端口），
+		// 无需扫描任何指纹浏览器进程，0ms 彻底根绝任意端口 WebRTC 绑定物理网卡穿透泄露。
+		nonTunUDPCond := []wfpFilterCondition0{
+			{
+				fieldKey:       wfpConditionIPProtocol,
+				matchType:      wfpMatchEqual,
+				conditionValue: wfpConditionValue0{typ: wfpDataTypeUint8, value: uintptr(wfpIPProtoUDP)},
+			},
+		}
+		if err := addFilter("SanTian WFP Block Non-TUN Public UDP V4", wfpLayerALEAuthConnectV4, wfpWeightBlockNonTunUDP, wfpActionBlock, nonTunUDPCond); err != nil {
+			return count, installedBrowsers, err
+		}
+		if err := addFilter("SanTian WFP Block Non-TUN Public UDP V6", wfpLayerALEAuthConnectV6, wfpWeightBlockNonTunUDP, wfpActionBlock, nonTunUDPCond); err != nil {
+			return count, installedBrowsers, err
+		}
+		return count, installedBrowsers, nil
+	}
+
+	// 8b. Weight 1 (Lowest, wfpModeTunFull): Catch-all hard BLOCK for any remaining outbound IPv4 & IPv6 traffic
 	if err := addFilter("SanTian WFP Block All Outbound V4", wfpLayerALEAuthConnectV4, wfpWeightBlockCatchAll, wfpActionBlock, nil); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 	if err := addFilter("SanTian WFP Block All Outbound V6", wfpLayerALEAuthConnectV6, wfpWeightBlockCatchAll, wfpActionBlock, nil); err != nil {
-		return count, err
+		return count, installedBrowsers, err
 	}
 
-	return count, nil
+	return count, installedBrowsers, nil
 }
 
 func disableWFPKillSwitch(logger *Logger) error {

@@ -124,8 +124,6 @@ type RuntimeState struct {
 	TunActive            bool         `json:"tunActive"`
 	TunStatus            string       `json:"tunStatus"`
 	LeakLockActive       bool         `json:"leakLockActive"`
-	CircuitBreakerActive bool         `json:"circuitBreakerActive"`
-	CircuitBreakerReason string       `json:"circuitBreakerReason,omitempty"`
 	NetworkHealthStatus  string       `json:"networkHealthStatus,omitempty"`
 	NetworkHealthTitle   string       `json:"networkHealthTitle,omitempty"`
 	NetworkHealthMessage string       `json:"networkHealthMessage,omitempty"`

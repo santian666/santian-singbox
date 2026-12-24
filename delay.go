@@ -952,22 +952,59 @@ func buildNativeProxyClientWithUpstreamTimeout(node Node, upstreamPort int, time
 	}
 }
 
-func localMixedProxyHTTPClient(mixedPort int, timeout time.Duration) (*http.Client, error) {
-	if mixedPort <= 0 {
-		return nil, errors.New("本地代理端口无效")
+var (
+	sharedLocalProxyTransportMu   sync.Mutex
+	sharedLocalProxyTransportPort int
+	sharedLocalProxyTransportInst *http.Transport
+)
+
+func resetSharedLocalProxyTransport() {
+	sharedLocalProxyTransportMu.Lock()
+	tr := sharedLocalProxyTransportInst
+	sharedLocalProxyTransportInst = nil
+	sharedLocalProxyTransportPort = 0
+	sharedLocalProxyTransportMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
-	proxyURL, err := url.Parse("http://127.0.0.1:" + strconv.Itoa(mixedPort))
+}
+
+func sharedLocalMixedProxyTransport(mixedPort int) (*http.Transport, error) {
+	if mixedPort <= 0 || mixedPort > 65535 {
+		return nil, fmt.Errorf("本地代理端口 %d 无效", mixedPort)
+	}
+	sharedLocalProxyTransportMu.Lock()
+	defer sharedLocalProxyTransportMu.Unlock()
+	if sharedLocalProxyTransportInst != nil && sharedLocalProxyTransportPort == mixedPort {
+		return sharedLocalProxyTransportInst, nil
+	}
+	if sharedLocalProxyTransportInst != nil {
+		old := sharedLocalProxyTransportInst
+		go old.CloseIdleConnections()
+	}
+	proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(mixedPort))}
+	tr := &http.Transport{
+		Proxy:               http.ProxyURL(proxyURL),
+		DialContext:         (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 4 * time.Second,
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     45 * time.Second,
+		DisableKeepAlives:   false,
+	}
+	sharedLocalProxyTransportPort = mixedPort
+	sharedLocalProxyTransportInst = tr
+	return tr, nil
+}
+
+func localMixedProxyHTTPClient(mixedPort int, timeout time.Duration) (*http.Client, error) {
+	tr, err := sharedLocalMixedProxyTransport(mixedPort)
 	if err != nil {
 		return nil, err
 	}
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyURL(proxyURL),
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   timeout,
-			ResponseHeaderTimeout: timeout,
-		},
+		Timeout:   timeout,
+		Transport: tr,
 	}, nil
 }
 

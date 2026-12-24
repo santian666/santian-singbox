@@ -263,7 +263,12 @@ func (a *App) recoverMissingTun(ctx context.Context, pid int, latest PersistStat
 	a.healthMu.Unlock()
 	a.logger.Info("TUN 连续异常，保留当前节点并重建入口：%s", tunReadyMessage(code))
 	a.cancelBackgroundChecks()
-	if err := a.manager.restartWithDNS(state, true, a.manager.runningDNSPlan()); err != nil {
+	restartPlan := a.manager.runningDNSPlan()
+	if checker := a.getDirectDNSChecker(); checker != nil && checker.PendingNetworkChangeOrForce() {
+		invalidateDirectDNSCache()
+		restartPlan = autoDNSPlan{}
+	}
+	if err := a.manager.restartWithDNS(state, true, restartPlan); err != nil {
 		a.logger.Error("TUN 自动恢复失败：%v", err)
 		a.enableTunKillSwitchIfConfigured(state.Settings)
 		a.setNetworkHealth("core_down", "TUN 自动恢复失败", err.Error(), true)
@@ -396,8 +401,8 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 	selectorDone := make(chan struct{})
 	mixed := make(chan error, 1)
 	go func() {
-		// 稍微错峰等待 selector 预热复用会话（最长 180ms），避免冷连接池下同时发起两条上游 TLS 握手触发中转并发丢包。
-		stagger := min(180*time.Millisecond, timeout/6)
+		// 等待 selector 率先建连预热复用会话（最长 800ms），避免冷连接池下过早（原 180ms < 冷握手 250~360ms）同时发起第 2 条上游 TCP 握手触发中转并发超时。
+		stagger := min(800*time.Millisecond, timeout/2)
 		if stagger > 0 {
 			timer := time.NewTimer(stagger)
 			select {
@@ -455,20 +460,14 @@ func (m *SingBoxManager) probeProxyPath(parent context.Context, settings Setting
 
 var checkTunDNSFunc = checkTunDNS
 
-// GUI 自身会被分流，显式绑定虚拟网卡查询。
-func checkTunDNS(ctx context.Context, ruleMode bool) error {
+// GUI 自身会被分流，显式绑定虚拟网卡查询本地 TUN DNS 入口（FakeIP/内存秒回），不额外产生公网 UDP 53 噪音。
+func checkTunDNS(ctx context.Context, _ bool) error {
 	dialer := net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP("172.19.0.1")}}
 	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "udp4", "172.19.0.2:53")
 	}}
-	if err := probeTunHosts(ctx, resolver.LookupIP, false, "cp.cloudflare.com.", "connectivitycheck.gstatic.com."); err != nil {
+	if err := probeTunHosts(ctx, resolver.LookupIP, false, "cp.cloudflare.com."); err != nil {
 		return fmt.Errorf("虚拟网卡 DNS 入口：%w", err)
-	}
-	// 全局模式允许 FakeIP；规则模式还要验证直连解析链路。
-	if ruleMode {
-		if err := probeTunHosts(ctx, resolver.LookupIP, true, "www.qq.com.", "www.jd.com."); err != nil {
-			return fmt.Errorf("直连域名解析：%w", err)
-		}
 	}
 	return nil
 }

@@ -1599,10 +1599,6 @@ var ia = ln((an, sn) => {
                 <select id="ruleSource"></select>
               </label>
 
-              <label class="switch hidden">
-                <input id="autoStart" type="checkbox" />
-                <span>开机自启动</span>
-              </label>
               <label class="switch" title="完整 TUN 下限制非代理外网连接，内核异常时保留防护。系统代理不接管所有 DNS 和 WebRTC 流量。">
                 <input id="circuitBreaker" type="checkbox" checked />
                 <span>内核级防泄露熔断保护（TUN）</span>
@@ -2478,7 +2474,6 @@ var ia = ln((an, sn) => {
         (c("systemProxy").checked = Boolean(s.settings.systemProxy)),
         (c("tunProxy").checked = Boolean(s.settings.tun)),
         (c("ruleSource").value = s.settings.ruleSource || "loyalsoldier"),
-        (c("autoStart").checked = !1),
         c("circuitBreaker") && (c("circuitBreaker").checked = s.settings.circuitBreaker !== !1),
         c("faultPopupOnHidden") && (c("faultPopupOnHidden").checked = s.settings.faultPopupOnHidden !== !1),
         (c("appProxy").checked = Boolean(s.settings.appProxy)),
@@ -2506,7 +2501,6 @@ var ia = ln((an, sn) => {
       t && document.activeElement !== c("directDomains") && (c("directDomains").value = s.settings.directDomains || ""),
       updateDirectDomainsVisibility(),
       (c("ruleSource").disabled = n),
-      (c("autoStart").disabled = !0),
       (c("appProxy").disabled = !1),
       (c("pickAppProxyFolder").disabled = r),
       (c("pickAppProxyApp").disabled = r),
@@ -5991,7 +5985,6 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       xe(n, e.proxyMap, t.proxyMap, "代理映射"),
       xe(n, Boolean(e.proxyMapDetour), Boolean(t.proxyMapDetour), "前置代理链"),
       xe(n, e.appProxy, t.appProxy, "全局代理应用"),
-      xe(n, Boolean(e.autoStart), Boolean(t.autoStart), "开机自启动"),
       xe(n, e.circuitBreaker !== !1, t.circuitBreaker !== !1, "智能分流熔断"),
       xe(n, e.faultPopupOnHidden !== !1, t.faultPopupOnHidden !== !1, "隐藏故障弹窗"),
       xe(n, Boolean(e.autoFailover), Boolean(t.autoFailover), "自动切换"),
@@ -6151,7 +6144,6 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         ue(0);
       }),
       we("ruleSource"),
-      we("autoStart"),
       we("circuitBreaker"),
       we("faultPopupOnHidden"),
       we("mixedPort", "input", 700),

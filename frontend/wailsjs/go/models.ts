@@ -631,8 +631,6 @@ export namespace main {
 	    tunActive: boolean;
 	    tunStatus: string;
 	    leakLockActive: boolean;
-	    circuitBreakerActive: boolean;
-	    circuitBreakerReason?: string;
 	    networkHealthStatus?: string;
 	    networkHealthTitle?: string;
 	    networkHealthMessage?: string;
@@ -670,8 +668,6 @@ export namespace main {
 	        this.tunActive = source["tunActive"];
 	        this.tunStatus = source["tunStatus"];
 	        this.leakLockActive = source["leakLockActive"];
-	        this.circuitBreakerActive = source["circuitBreakerActive"];
-	        this.circuitBreakerReason = source["circuitBreakerReason"];
 	        this.networkHealthStatus = source["networkHealthStatus"];
 	        this.networkHealthTitle = source["networkHealthTitle"];
 	        this.networkHealthMessage = source["networkHealthMessage"];

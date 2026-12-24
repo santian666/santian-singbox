@@ -528,6 +528,7 @@ func (m *SingBoxManager) selectOutbound(tag string, fast bool) error {
 	if tag == "" {
 		return errors.New("节点出站标识为空")
 	}
+	resetSharedLocalProxyTransport()
 	payload, err := json.Marshal(map[string]string{"name": tag})
 	if err != nil {
 		return err
@@ -1618,7 +1619,6 @@ func (m *SingBoxManager) ApplyCoreUpdate(candidate *coreUpdateCandidate, state P
 }
 
 var resolveDirectDNSPlanFunc = resolveDirectDNSPlan
-var errTunDNSUnavailable = errors.New("直连 DNS 两轮探测均未通过，未接管 TUN，请检查物理网卡和 DNS 连接")
 
 func (m *SingBoxManager) startupDNSPlan(state PersistState) (autoDNSPlan, error) {
 	_, wasTun, _ := m.CachedRuntimeInfo()
@@ -1628,28 +1628,26 @@ func (m *SingBoxManager) startupDNSPlan(state PersistState) (autoDNSPlan, error)
 	}
 	plan := resolveDirectDNSPlanFunc(m.logger)
 	if plan.Direct.Server == "" {
-		// 更新交接或网卡刚恢复时可能短暂无响应，只追加一轮有界探测。
+		// 更新交接或网卡刚恢复时可能短暂无响应，仅追加一轮有界探测。
 		plan = resolveDirectDNSPlanFunc(m.logger)
 	}
 	if plan.Direct.Server != "" {
 		return plan, nil
 	}
-	if previous := m.runningDNSPlan(); previous.Direct.Server != "" && (wasTun || !effectiveTun(state.Settings)) {
+	if previous := m.runningDNSPlan(); previous.Direct.Server != "" {
+		previous.IntranetServer = detectPrivateIntranetDNS()
 		if m.logger != nil {
-			m.logger.Warn("直连 DNS 复测未通过，沿用当前内核的解析配置，等待巡检")
+			m.logger.Warn("直连 DNS 复测暂时超时，沿用上次可用解析配置（%s），不阻断代理启动", previous.Direct.Server)
 		}
 		return previous, nil
 	}
-	if effectiveTun(state.Settings) {
-		return autoDNSPlan{}, errTunDNSUnavailable
-	}
-	// 系统代理和独立映射仍可通过 IP 节点出网，不能据此判定节点失效。
+	// 启动瞬时网络波动时绝不阻断 TUN 或全局/IP 节点启动，直接使用高可用国内公共主备 DNS + 物理私网内网通道。
+	fallbackPlan := defaultAutoDNSPlan()
+	fallbackPlan.IntranetServer = detectPrivateIntranetDNS()
 	if m.logger != nil {
-		m.logger.Warn("直连 DNS 复测未通过，临时使用默认地址，未启用备用解析，等待巡检")
+		m.logger.Warn("直连 DNS 探测暂时超时，启用默认国内公共 DNS（主 %s，备 %s）直接启动代理", fallbackPlan.Direct.Server, fallbackPlan.BackupServer)
 	}
-	plan.Direct = dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]}
-	plan.BackupServer = ""
-	return plan, nil
+	return fallbackPlan, nil
 }
 
 func (m *SingBoxManager) Start(state PersistState) error {
@@ -1813,7 +1811,7 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, dnsPlan autoDNSP
 		if checkErr != nil && unsupportedDNSFallback(checkErr) {
 			// 仅回退旧内核不支持的解析参数，保留出口和内网隔离规则。
 			dnsPlan.legacyDNS = true
-			config["route"].(map[string]interface{})["default_domain_resolver"] = dnsPlan.dialResolver()
+			config["route"].(map[string]interface{})["default_domain_resolver"] = dnsPlan.dialResolverForSelected(node)
 			config["dns"] = buildDNSConfigForSelected(state.Settings, "proxy", dnsPlan, true, state.Nodes, node)
 			data, err = json.MarshalIndent(config, "", "  ")
 			if err != nil {
@@ -2001,6 +1999,7 @@ func (m *SingBoxManager) startRuntimeLocked(state PersistState, dnsPlan autoDNSP
 	if backup != "" {
 		m.logger.Info("TUN 规则模式直连 DNS：主 %s，备 %s", dnsPlan.Direct.Server, backup)
 	}
+	resetSharedLocalProxyTransport()
 	m.logger.Info("sing-box 已启动，本地混合代理端口：%d", state.Settings.MixedPort)
 	return nil
 }
@@ -2267,6 +2266,7 @@ func waitStaleSingBoxGone(path string, selfPID int, timeout time.Duration) {
 }
 
 func (m *SingBoxManager) stopLocked(disableSystemProxy bool, cleanupTun bool, waitProcessGone bool) error {
+	resetSharedLocalProxyTransport()
 	m.flushPendingSelectedDefaultLocked()
 	m.proxyMapStartPort = 0
 	m.proxyMapPortCount = 0
@@ -2707,8 +2707,13 @@ func (m *SingBoxManager) logSingboxLine(line string) {
 	if text == "" {
 		return
 	}
-	if strings.Contains(strings.ToLower(text), "missing default interface") {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "missing default interface") {
 		m.notifyNetworkInterfaceLost()
+	}
+	if strings.Contains(lower, "context canceled") && (!m.Running() || isOSShuttingDown()) {
+		m.logger.Info("内核：%s", text)
+		return
 	}
 	if isSingboxErrorLog(text) {
 		m.logger.Error("内核：%s", text)
@@ -2982,7 +2987,7 @@ func buildSingBoxConfig(state PersistState, selected Node, cachePath string, inc
 	final := "proxy"
 	route := map[string]interface{}{
 		"auto_detect_interface":   true,
-		"default_domain_resolver": dnsPlan.dialResolver(),
+		"default_domain_resolver": dnsPlan.dialResolverForSelected(selected),
 		"rules":                   buildRouteRulesForSelected(settings, state.Nodes, selected, includeRemoteRuleSets),
 		"final":                   final,
 	}
@@ -4880,8 +4885,16 @@ func unsupportedDNSFallback(err error) bool {
 }
 
 func (plan autoDNSPlan) dialResolver() map[string]interface{} {
-	// 节点引导与直连拨号不经过入站 DNS 规则，单独限制等待时间。
-	resolver := map[string]interface{}{"server": "direct-dns", "strategy": "prefer_ipv4"}
+	return plan.dialResolverForSelected(Node{})
+}
+
+func (plan autoDNSPlan) dialResolverForSelected(selected Node) map[string]interface{} {
+	// 节点引导与直连拨号不经过入站 DNS 规则；非 IPv6 节点使用 ipv4_only，砍掉无意义的 exchange6 (AAAA) 双倍请求。
+	strategy := "ipv4_only"
+	if nodeSupportsIPv6(selected) {
+		strategy = "prefer_ipv4"
+	}
+	resolver := map[string]interface{}{"server": "direct-dns", "strategy": strategy}
 	if !plan.legacyDNS {
 		resolver["timeout"] = "2500ms"
 	}
@@ -4994,15 +5007,23 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	}
 
 	if settings.FakeDNS {
-		aaaa := map[string]interface{}{
-			"query_type": []string{"AAAA"},
-			"action":     "predefined",
-			"rcode":      "NOERROR",
+		if settings.Tun {
+			if !nodeSupportsIPv6(selected) {
+				dnsRules = append(dnsRules, map[string]interface{}{
+					"inbound":    []string{"tun-in"},
+					"query_type": []string{"AAAA"},
+					"action":     "predefined",
+					"rcode":      "NOERROR",
+				})
+			}
+		} else {
+			dnsRules = append(dnsRules, map[string]interface{}{
+				"query_type": []string{"AAAA"},
+				"action":     "predefined",
+				"rcode":      "NOERROR",
+			})
 		}
-		if settings.Tun && !nodeSupportsIPv6(selected) {
-			aaaa["inbound"] = []string{"tun-in"}
-		}
-		dnsRules = append(dnsRules, aaaa, map[string]interface{}{
+		dnsRules = append(dnsRules, map[string]interface{}{
 			"query_type": []string{"HTTPS", "SVCB"},
 			"action":     "reject",
 		})
@@ -5054,12 +5075,6 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		if !bootstrapSeen[endpoint.Host] {
 			bootstrapSeen[endpoint.Host] = true
 			bootstrapDomains = append(bootstrapDomains, endpoint.Host)
-		}
-	}
-	for _, ntpDomain := range []string{"time.windows.com", "time.apple.com", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"} {
-		if !bootstrapSeen[ntpDomain] {
-			bootstrapSeen[ntpDomain] = true
-			bootstrapDomains = append(bootstrapDomains, ntpDomain)
 		}
 	}
 	// 内网引导域名已由前面的单标签和保留后缀规则覆盖。
@@ -5130,22 +5145,33 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		if fallback != "" {
 			primary := maps.Clone(rule)
 			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A", "AAAA"}
-			primary["action"], primary["timeout"] = "evaluate", "800ms"
-			// 只有主 DNS 给出正常响应时才结束评估。NXDOMAIN、SERVFAIL
-			// 和超时必须继续走备用 DNS，避免路由器的错误结果截断备用链。
-			success := map[string]interface{}{
+			primary["action"], primary["timeout"] = "evaluate", "1000ms"
+			// 只有主 DNS 给出正常 NOERROR 响应时才结束评估；超时、SERVFAIL 或被运营商透明缓存劫持的错误 NXDOMAIN 继续由备用 DNS 兜底核验。
+			dnsRules = append(dnsRules, primary, map[string]interface{}{
 				"inbound":        []string{"tun-in"},
 				"query_type":     []string{"A", "AAAA"},
 				"match_response": true,
 				"response_rcode": "NOERROR",
 				"action":         "respond",
-			}
+			})
 			backup := maps.Clone(primary)
-			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "1s"
-			dnsRules = append(dnsRules, primary, success, backup)
+			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "1200ms"
+			dnsRules = append(dnsRules, backup)
 		}
 		dnsRules = append(dnsRules, rule)
 	}
+	// NTP 走 domain_suffix（覆盖 0.cn.pool.ntp.org / uk.pool.ntp.org 等子域），规则模式下具备主备回退，全局模式下亦直连解析不落入 FakeIP。
+	addPublicDirectDNS("domain_suffix", slices.Clone(ntpDirectDomainSuffixes))
+	ntpGlobalRule := map[string]interface{}{
+		"domain_suffix": slices.Clone(ntpDirectDomainSuffixes),
+		"clash_mode":    "global",
+		"action":        "route",
+		"server":        "direct-dns",
+	}
+	if !dnsPlan.legacyDNS {
+		ntpGlobalRule["timeout"] = "2500ms"
+	}
+	dnsRules = append(dnsRules, ntpGlobalRule)
 	addPublicDirectDNS("domain_suffix", []string{"msftconnecttest.com", "msftncsi.com"})
 	if includeRemoteRuleSets {
 		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
@@ -5197,6 +5223,8 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		"strategy": strategy,
 	}
 }
+
+var ntpDirectDomainSuffixes = []string{"time.windows.com", "time.apple.com", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"}
 
 var intranetDomainSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "corp", "intra", "intranet"}
 
@@ -5622,18 +5650,10 @@ func verifyProxyURLsContext(parent context.Context, port int, timeout time.Durat
 
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
-	dialTimeout := timeout
-	if dialTimeout > 4*time.Second {
-		dialTimeout = 4 * time.Second
+	transport, err := sharedLocalMixedProxyTransport(port)
+	if err != nil {
+		return err
 	}
-	transport := &http.Transport{
-		Proxy:               http.ProxyURL(proxyURL),
-		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
-		TLSHandshakeTimeout: dialTimeout,
-		DisableKeepAlives:   true,
-	}
-	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
@@ -5642,32 +5662,66 @@ func verifyProxyURLsContext(parent context.Context, port int, timeout time.Durat
 		},
 	}
 
+	probeOne := func(rawURL string) error {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return errors.New("验证地址为空")
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		req.Header.Set("User-Agent", stealthBrowserUserAgent)
+		resp, doErr := client.Do(req)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if doErr == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300 ||
+				(req.URL.Path == "/generate_204" && resp.StatusCode != http.StatusNoContent)) {
+				doErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
+		}
+		return doErr
+	}
+
+	if len(probeURLs) == 1 {
+		if probeErr := probeOne(probeURLs[0]); probeErr != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("代理出网验证超时：%w", ctx.Err())
+			}
+			return fmt.Errorf("%s：%v", strings.TrimSpace(probeURLs[0]), probeErr)
+		}
+		return nil
+	}
+
 	type probeResult struct {
 		url string
 		err error
 	}
 	results := make(chan probeResult, len(probeURLs))
-	for _, rawURL := range probeURLs {
+	firstFailed := make(chan struct{})
+	for idx, rawURL := range probeURLs {
+		idx := idx
 		rawURL := strings.TrimSpace(rawURL)
 		go func() {
-			if rawURL == "" {
-				results <- probeResult{err: errors.New("验证地址为空")}
-				return
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-			if err == nil {
-				req.Header.Set("User-Agent", stealthBrowserUserAgent)
-				var resp *http.Response
-				resp, err = client.Do(req)
-				if resp != nil {
-					_ = resp.Body.Close()
-					if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300 ||
-						(req.URL.Path == "/generate_204" && resp.StatusCode != http.StatusNoContent)) {
-						err = fmt.Errorf("HTTP %d", resp.StatusCode)
-					}
+			// 多备用站点采用 Happy-Eyeballs 错峰（首站快速失败或 220ms 未返回才补发次站），避免冷连接同时并发撞击中转机。
+			if idx > 0 {
+				timer := time.NewTimer(220 * time.Millisecond)
+				select {
+				case <-firstFailed:
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					results <- probeResult{url: rawURL, err: ctx.Err()}
+					return
 				}
+				timer.Stop()
 			}
-			results <- probeResult{url: rawURL, err: err}
+			probeErr := probeOne(rawURL)
+			if idx == 0 && probeErr != nil {
+				close(firstFailed)
+			}
+			results <- probeResult{url: rawURL, err: probeErr}
 		}()
 	}
 

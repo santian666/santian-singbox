@@ -126,10 +126,7 @@ func TestDNSRecheckSupersededByUser(t *testing.T) {
 	checker := newDirectDNSHealthChecker(app)
 	checker.getFingerprint = func() networkFingerprint { return networkFingerprint{} }
 	checker.invalidateCache = nil
-	checker.probeHost = func(server, host string) (time.Duration, bool) {
-		if host != "entry.example" {
-			t.Fatalf("未使用实际出站域名：%s", host)
-		}
+	checker.probeDNS = func(server string) (time.Duration, bool) {
 		return 0, server == "192.0.2.2"
 	}
 	checker.resolvePlan = func() (string, string) { return "192.0.2.2", "physical" }

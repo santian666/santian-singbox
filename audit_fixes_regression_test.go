@@ -906,19 +906,18 @@ func TestSingBoxManagerRealStartHealthCheckAndStopNoDeadlock(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected unauthenticated Clash API request to return 401, got %d", resp.StatusCode)
 	}
-	// 第二个端口被占用时，重启不能阻塞主入口或让第三个端口前移。
+	// 第二个端口被占用时，重启不能阻塞主入口或让第三个端口前移（避开 Windows 49152-65535 动态临时出站端口段以防测试期撞车）。
 	var occupied net.Listener
-	for attempt := 0; attempt < 20; attempt++ {
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	for base := 38200; base < 45000; base += 10 {
+		if !isTCPPortFree("127.0.0.1", base-1) || !isTCPPortFree("127.0.0.1", base+1) {
+			continue
+		}
+		ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(base)))
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		if port < 65535 && isTCPPortFree("127.0.0.1", port-1) && isTCPPortFree("127.0.0.1", port+1) {
-			occupied = ln
-			break
-		}
-		_ = ln.Close()
+		occupied = ln
+		break
 	}
 	if occupied == nil {
 		t.Fatal("未找到可测试的三个连续端口")

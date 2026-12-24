@@ -191,6 +191,7 @@ type recordedWFPFilter struct {
 type fakeWFPBackend struct {
 	openErr         error
 	filterFailAt    int
+	failAppIDSubstr string
 	nextHandle      uintptr
 	openCalls       int
 	closeCalls      int
@@ -280,6 +281,9 @@ func (f *fakeWFPBackend) FilterAdd(engine uintptr, filter *wfpFilter0) (uint64, 
 }
 
 func (f *fakeWFPBackend) GetAppIDFromFileName(path string) (*wfpByteBlob, error) {
+	if f.failAppIDSubstr != "" && strings.Contains(strings.ToLower(path), strings.ToLower(f.failAppIDSubstr)) {
+		return nil, errors.New("simulated mapped-drive GetAppIDFromFileName failure")
+	}
 	f.allocatedBlobs++
 	b := []byte(path)
 	return &wfpByteBlob{size: uint32(len(b)), data: &b[0]}, nil
@@ -638,7 +642,7 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 	if fake.openCalls != 2 || fake.closeCalls != 1 {
 		t.Fatalf("expected atomic session replacement (open=2, close=1), got open=%d close=%d", fake.openCalls, fake.closeCalls)
 	}
-	var tunGuardDNS53, tunGuardDoT853, tunGuardSTUN int
+	var tunGuardDNS53, tunGuardDoT853, tunGuardSTUN, tunGuardNonTunPublicUDP, tunGuardDHCP, tunGuardBrowserUDP int
 	var tunGuardCatchAll, tunGuardPermitV4, tunGuardPermitV6 bool
 	for _, flt := range fake.filters {
 		if strings.HasPrefix(flt.name, "SanTian WFP Block Non-TUN DNS ") {
@@ -650,6 +654,15 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 		if strings.HasPrefix(flt.name, "SanTian WFP Block WebRTC STUN ") {
 			tunGuardSTUN++
 		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Block Non-TUN Public UDP ") && flt.weightVal == wfpWeightBlockNonTunUDP && flt.action == wfpActionBlock {
+			tunGuardNonTunPublicUDP++
+		}
+		if strings.HasPrefix(flt.name, "SanTian WFP Permit DHCPv") && flt.weightVal == wfpWeightAllowLocalNet {
+			tunGuardDHCP++
+		}
+		if flt.name == "SanTian WFP Block Browser UDP" {
+			tunGuardBrowserUDP++
+		}
 		if strings.HasPrefix(flt.name, "SanTian WFP Block All Outbound ") {
 			tunGuardCatchAll = true
 		}
@@ -660,8 +673,14 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 			tunGuardPermitV6 = true
 		}
 	}
-	if tunGuardDNS53 != 4 || tunGuardDoT853 != 4 || tunGuardSTUN != len(webRTCSTUNBlockPorts)*4 || !tunGuardPermitV4 || !tunGuardPermitV6 {
-		t.Fatalf("TUN LeakGuard missing required rules: dns53=%d dot853=%d stun=%d tunV4=%v tunV6=%v", tunGuardDNS53, tunGuardDoT853, tunGuardSTUN, tunGuardPermitV4, tunGuardPermitV6)
+	if tunGuardDNS53 != 4 || tunGuardDoT853 != 4 || tunGuardSTUN != len(webRTCSTUNBlockPorts)*4 ||
+		tunGuardNonTunPublicUDP != 2 || tunGuardDHCP != 2 || tunGuardBrowserUDP != 0 ||
+		!tunGuardPermitV4 || !tunGuardPermitV6 {
+		t.Fatalf("TUN LeakGuard static rule mismatch: dns53=%d dot853=%d stun=%d nonTunUDP=%d dhcp=%d browserUDP=%d tunV4=%v tunV6=%v",
+			tunGuardDNS53, tunGuardDoT853, tunGuardSTUN, tunGuardNonTunPublicUDP, tunGuardDHCP, tunGuardBrowserUDP, tunGuardPermitV4, tunGuardPermitV6)
+	}
+	if len(wfpKS.browsers) != 0 {
+		t.Fatalf("TUN LeakGuard must NOT scan browser processes, got browsers=%v", wfpKS.browsers)
 	}
 	if tunGuardCatchAll {
 		t.Fatal("TUN LeakGuard (CircuitBreaker=false) must NOT install catch-all internet block")
@@ -688,5 +707,25 @@ func TestWFPThreeModesSystemProxyAndTunLeakGuards(t *testing.T) {
 	// Turning all entrances off releases WFP session cleanly.
 	if app.syncAlwaysOnWFPKillSwitch(Settings{}) || isWFPKillSwitchActive() || currentWFPProtectionMode() != wfpModeOff {
 		t.Fatal("expected WFP session disabled when all proxy entrances are off")
+	}
+
+	// SystemProxy mode must tolerate a browser path failing GetAppIDFromFileName (e.g. mapped drive / virtual volume) without aborting WFP or startup.
+	brave := filepath.Join(dir, `BraveSoftware\Brave-Browser\Application\brave.exe`)
+	if err := os.MkdirAll(filepath.Dir(brave), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brave, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fake.filters = nil
+	fake.failAppIDSubstr = "brave.exe"
+	if !app.syncAlwaysOnWFPKillSwitch(Settings{SystemProxy: true}) {
+		t.Fatal("expected SystemProxy WFP to succeed even when one browser path fails GetAppIDFromFileName")
+	}
+	if fake.txnAborts != 0 || currentWFPProtectionMode() != wfpModeSystemProxyGuard {
+		t.Fatalf("expected 0 transaction aborts and active SystemProxyGuard, aborts=%d mode=%v", fake.txnAborts, currentWFPProtectionMode())
+	}
+	if fake.freeCalls != fake.allocatedBlobs {
+		t.Fatalf("expected 0 leaked blobs when skipping broken browser path: alloc=%d free=%d", fake.allocatedBlobs, fake.freeCalls)
 	}
 }

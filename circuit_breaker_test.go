@@ -50,8 +50,8 @@ func TestCircuitBreakerPreventsDisablingTunOnFailure(t *testing.T) {
 		t.Fatalf("expected TUN to remain true, but was set to %v", currentSettings.Tun)
 	}
 	st := app.State()
-	if st.CircuitBreakerActive || st.CircuitBreakerReason != "" || !st.Settings.CircuitBreaker {
-		t.Fatal("启动失败不能篡改熔断设置或报告旧熔断状态")
+	if !st.Settings.CircuitBreaker {
+		t.Fatal("启动失败不能篡改熔断设置")
 	}
 }
 
@@ -81,7 +81,7 @@ func TestCircuitBreakerDisabledDisablesTunOnFailure(t *testing.T) {
 	if !currentSettings.Tun {
 		t.Fatalf("expected TUN to remain true to prevent real IP leak, but was set to %v", currentSettings.Tun)
 	}
-	if st := app.State(); st.CircuitBreakerActive || st.LeakLockActive || st.Settings.CircuitBreaker {
+	if st := app.State(); st.LeakLockActive || st.Settings.CircuitBreaker {
 		t.Fatal("未开启熔断时不能显示防漏锁定")
 	}
 }
