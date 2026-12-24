@@ -2794,6 +2794,7 @@ func (a *App) SaveSettings(settings Settings) (err error) {
 	state := a.store.Snapshot()
 	current := state.Settings
 	normalizeSettings(&current)
+	settings.ProxyMapDetour = false
 	enforceProxyEntryTransition(current, &settings)
 	normalizeSettings(&settings)
 	a.manager.SetSOCKS5TestProxyPort(settings.MixedPort)

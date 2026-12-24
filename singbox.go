@@ -2711,7 +2711,7 @@ func (m *SingBoxManager) logSingboxLine(line string) {
 	if strings.Contains(lower, "missing default interface") {
 		m.notifyNetworkInterfaceLost()
 	}
-	if strings.Contains(lower, "context canceled") && (!m.Running() || isOSShuttingDown()) {
+	if (strings.Contains(lower, "context canceled") || strings.Contains(lower, "operation was canceled")) && (!m.Running() || isOSShuttingDown()) {
 		m.logger.Info("内核：%s", text)
 		return
 	}

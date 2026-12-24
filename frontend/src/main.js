@@ -1685,13 +1685,13 @@ var ia = ln((an, sn) => {
       </section>
     </div>
 
-    <div id="proxyMapPage" class="page hidden">
+    <div id="proxyMapPage" class="page hidden is-unmapped">
       <section class="page-title-row proxy-map-title-row">
         <div class="proxy-map-title">
           <h1>代理映射</h1>
           <span class="muted">为节点生成本地代理端口（支持 SOCKS5 / HTTP）</span>
         </div>
-        <div class="proxy-map-top-actions">
+        <div id="proxyMapTopActions" class="proxy-map-top-actions hidden">
           <button id="copyProxyMapSocks5" class="ghost page-action" type="button" title="批量复制所有映射为 socks5://127.0.0.1:端口">复制 SOCKS5</button>
           <button id="exportProxyMapCsv" class="ghost page-action" type="button" title="导出为指纹浏览器 (AdsPower/比特等) 格式 CSV">导出指纹浏览器 CSV</button>
           <button id="copyProxyMapAll" class="primary page-action" type="button" title="复制所有 127.0.0.1:端口">复制全部</button>
@@ -1702,7 +1702,7 @@ var ia = ln((an, sn) => {
           <span class="option-icon">M</span>
           <span class="option-text">
             <strong>启用映射</strong>
-            <span>启用后为节点分配独立本地端口（支持 SOCKS5 与 HTTP）</span>
+            <span>为所选分组节点分配独立本地端口</span>
           </span>
           <input id="proxyMap" type="checkbox" />
           <span class="toggle-ui" aria-hidden="true"></span>
@@ -1711,28 +1711,26 @@ var ia = ln((an, sn) => {
           <span>起始端口</span>
           <input id="proxyMapStartPort" type="number" min="1024" max="65535" value="52001" />
         </label>
-        <div class="field proxy-map-group-field">
-          <span>映射分组</span>
-          <div id="proxyMapGroupSelect" class="proxy-map-group-select">
-            <button id="proxyMapGroupToggle" class="proxy-map-group-toggle" type="button" aria-expanded="false">
-              <span id="proxyMapGroupText">全部分组</span>
-              <span class="proxy-map-group-arrow" aria-hidden="true">v</span>
-            </button>
-            <div id="proxyMapGroupMenu" class="proxy-map-group-menu hidden"></div>
-          </div>
+        <div id="proxyMapGroupSelect" class="field proxy-map-group-field">
+          <button id="proxyMapGroupToggle" class="proxy-map-group-toggle" type="button" aria-expanded="false">
+            <span class="proxy-map-group-info">
+              <span class="proxy-map-group-meta">
+                <span class="proxy-map-group-label">映射分组</span>
+                <span id="proxyMapGroupBadge" class="proxy-map-group-badge">全部</span>
+              </span>
+              <span id="proxyMapGroupText" class="proxy-map-group-value">全部分组</span>
+            </span>
+            <span class="proxy-map-group-arrow-box" aria-hidden="true">
+              <svg class="proxy-map-group-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </span>
+          </button>
+          <div id="proxyMapGroupMenu" class="proxy-map-group-menu hidden"></div>
         </div>
         <div id="proxyMapSummary" class="proxy-map-summary">未启用</div>
-        <label class="option-card switch-card proxy-map-detour-card" for="proxyMapDetour" title="将明文 Socks5 / HTTP 映射节点经当前主代理节点加密中转，隐藏本机真实发起 IP">
-          <span class="option-icon">D</span>
-          <span class="option-text">
-            <strong>前置代理链保护（住宅 IP 中转）</strong>
-            <span>将明文 Socks5 / HTTP 映射节点经当前主代理节点加密中转，隐藏本机真实发起 IP</span>
-          </span>
-          <input id="proxyMapDetour" type="checkbox" />
-          <span class="toggle-ui" aria-hidden="true"></span>
-        </label>
       </section>
-      <section class="panel proxy-map-panel">
+      <section id="proxyMapRelationPanel" class="panel proxy-map-panel hidden">
         <div class="panel-head">
           <h2>对应关系</h2>
           <span id="proxyMapCount" class="muted">0 个映射</span>
@@ -2469,8 +2467,7 @@ var ia = ln((an, sn) => {
         ((c("mixedPort").value = s.settings.mixedPort || 20808),
         (c("proxyMap").checked = Boolean(s.settings.proxyMap)),
         (c("proxyMapStartPort").value = s.settings.proxyMapStartPort || 52001),
-        c("proxyMapDetour") && (c("proxyMapDetour").checked = Boolean(s.settings.proxyMapDetour)),
-        Dn(e.groups || [], Ze(s.settings)),
+        Dn(e.groups || [], Ze(s.settings), e.nodes || []),
         (c("systemProxy").checked = Boolean(s.settings.systemProxy)),
         (c("tunProxy").checked = Boolean(s.settings.tun)),
         (c("ruleSource").value = s.settings.ruleSource || "loyalsoldier"),
@@ -2507,9 +2504,8 @@ var ia = ln((an, sn) => {
       _t(),
       (c("mixedPort").disabled = n || startupPending),
       (c("proxyMap").disabled = Rt() || startupPending),
-      c("proxyMapDetour") && (c("proxyMapDetour").disabled = Rt() || startupPending),
       (c("proxyMapStartPort").disabled = n || startupPending),
-      (c("proxyMapGroupToggle").disabled = Rt() || startupPending),
+      (c("proxyMapGroupToggle").disabled = n || Rt() || startupPending),
       (c("systemProxy").disabled = Rt() || startupPending),
       (c("tunProxy").disabled = Rt() || startupPending),
       (c("directDomains").disabled = ke(s.selectedMode) !== "rule"),
@@ -2603,28 +2599,90 @@ var ia = ln((an, sn) => {
       n = t.value;
     ((t.innerHTML = e.map((a) => `<option value="${m(a.id)}">${m(a.name)}</option>`).join("")), n && (t.value = n));
   }
-  function Dn(e, t) {
+  function Dn(e, t, nodesArg) {
+    var st;
     const n = c("proxyMapGroupMenu"),
-      a = new Set(t || []);
-    n.innerHTML = (e || [])
-      .map(
-        (o) => `
-      <label class="proxy-map-group-option">
-        <input type="checkbox" data-proxy-map-group="${m(o.id)}" />
-        <span>${m(o.name)}</span>
-      </label>
-    `,
-      )
-      .join("");
-    const r = new Set((e || []).map((o) => o.id)),
-      i = Array.from(a).filter((o) => r.has(o));
+      groups = e || [],
+      allNodes = Array.isArray(nodesArg) ? nodesArg : (((st = s.lastState) == null ? void 0 : st.nodes) || []),
+      counts = new Map();
+    allNodes.forEach((nd) => {
+      const gid = (nd && nd.groupId) || "default";
+      counts.set(gid, (counts.get(gid) || 0) + 1);
+    });
+    const a = new Set(t || []),
+      r = new Set(groups.map((o) => o.id)),
+      i = Array.from(a).filter((o) => r.has(o)),
+      isAll = i.length === 0;
+    n.innerHTML = `
+      <div class="proxy-map-group-menu-head">
+        <span>选择要映射的节点分组</span>
+        <button type="button" class="proxy-map-group-reset${isAll ? " hidden" : ""}" data-proxy-map-reset="1">重置全部</button>
+      </div>
+      <div class="proxy-map-group-list">
+        <label class="proxy-map-group-option proxy-map-group-all${isAll ? " is-selected" : ""}">
+          <input type="checkbox" data-proxy-map-all="1" ${isAll ? "checked" : ""} />
+          <span class="proxy-map-group-check" aria-hidden="true"></span>
+          <span class="proxy-map-group-name">全部分组</span>
+          <em class="proxy-map-group-count">${allNodes.length}</em>
+        </label>
+        ${groups.length ? '<div class="proxy-map-group-divider" role="separator"></div>' : ""}
+        ${groups
+          .map((o) => {
+            const checked = i.includes(o.id),
+              cnt = counts.get(o.id) || 0;
+            return `
+          <label class="proxy-map-group-option${checked ? " is-selected" : ""}">
+            <input type="checkbox" data-proxy-map-group="${m(o.id)}" ${checked ? "checked" : ""} />
+            <span class="proxy-map-group-check" aria-hidden="true"></span>
+            <span class="proxy-map-group-name" title="${m(o.name)}">${m(o.name)}</span>
+            <em class="proxy-map-group-count">${cnt}</em>
+          </label>`;
+          })
+          .join("")}
+      </div>
+    `;
+    const syncMenuVisual = (selectedIds) => {
+      const allActive = selectedIds.length === 0,
+        allInput = n.querySelector("[data-proxy-map-all]"),
+        allRow = n.querySelector(".proxy-map-group-all"),
+        resetBtn = n.querySelector("[data-proxy-map-reset]");
+      if (allInput) allInput.checked = allActive;
+      if (allRow) allRow.classList.toggle("is-selected", allActive);
+      if (resetBtn) resetBtn.classList.toggle("hidden", allActive);
+      n.querySelectorAll("[data-proxy-map-group]").forEach((el) => {
+        const on = selectedIds.includes(el.dataset.proxyMapGroup);
+        el.checked = on;
+        const row = el.closest(".proxy-map-group-option");
+        if (row) row.classList.toggle("is-selected", on);
+      });
+    };
+    const clearToAll = () => {
+      n.querySelectorAll("[data-proxy-map-group]").forEach((el) => {
+        el.checked = !1;
+      });
+      syncMenuVisual([]);
+      (Zr(), saveProxyMapGroupsOnly());
+    };
+    const allCheckbox = n.querySelector("[data-proxy-map-all]");
+    if (allCheckbox) {
+      allCheckbox.addEventListener("change", () => {
+        clearToAll();
+      });
+    }
+    const resetBtn = n.querySelector("[data-proxy-map-reset]");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", (ev) => {
+        (ev.preventDefault(), ev.stopPropagation(), clearToAll());
+      });
+    }
     (n.querySelectorAll("[data-proxy-map-group]").forEach((o) => {
-      ((o.checked = i.includes(o.dataset.proxyMapGroup)),
-        o.addEventListener("change", () => {
-          (Zr(o), saveProxyMapGroupsOnly());
-        }));
+      o.addEventListener("change", () => {
+        const nextIds = Nt();
+        syncMenuVisual(nextIds);
+        (Zr(o), saveProxyMapGroupsOnly());
+      });
     }),
-      Gt(e, i),
+      Gt(groups, i, allNodes),
       (s.settings.proxyMapGroupIds = i),
       (s.settings.proxyMapGroupId = i[0] || ""));
   }
@@ -3286,20 +3344,30 @@ var ia = ln((an, sn) => {
       r = it(e),
       activeRows = r.filter((item) => !item.disabled),
       disabledCount = r.length - activeRows.length,
-      i = r.length ? r[r.length - 1].port : a;
-    ((c("proxyMapCount").textContent = disabledCount > 0 ? `${activeRows.length}/${r.length} 个可用` : `${r.length} 个映射`),
-      (c("copyProxyMapAll").disabled = Boolean(s.busyKey) || !activeRows.length),
-      c("copyProxyMapSocks5") && (c("copyProxyMapSocks5").disabled = Boolean(s.busyKey) || !activeRows.length),
-      c("exportProxyMapCsv") && (c("exportProxyMapCsv").disabled = Boolean(s.busyKey) || !activeRows.length),
+      i = r.length ? r[r.length - 1].port : a,
+      canAct = n && !s.busyKey && activeRows.length > 0;
+    (c("proxyMapPage") && c("proxyMapPage").classList.toggle("is-unmapped", !n),
+      c("proxyMapRelationPanel") && c("proxyMapRelationPanel").classList.toggle("hidden", !n),
+      c("proxyMapTopActions") && c("proxyMapTopActions").classList.toggle("hidden", !n),
+      (c("proxyMapCount").textContent = disabledCount > 0 ? `${activeRows.length}/${r.length} 个可用` : `${r.length} 个映射`),
+      (c("copyProxyMapAll").disabled = !canAct),
+      c("copyProxyMapSocks5") && (c("copyProxyMapSocks5").disabled = !canAct),
+      c("exportProxyMapCsv") && (c("exportProxyMapCsv").disabled = !canAct),
       (c("proxyMapSummary").textContent = n
-        ? disabledCount > 0
-          ? `已启用 ${a}${r.length > 1 ? `-${i}` : ""}（已隔离停用 ${disabledCount} 个异常端口）`
-          : `已启用 ${a}${r.length > 1 ? `-${i}` : ""}`
+        ? r.length === 0
+          ? "已启用（无匹配节点）"
+          : disabledCount > 0
+            ? `已启用 ${a}${r.length > 1 ? `-${i}` : ""}（隔离 ${disabledCount} 个）`
+            : `已启用 ${a}${r.length > 1 ? `-${i}` : ""}`
         : "未启用"),
       c("proxyMapSummary").classList.toggle("enabled", n && activeRows.length > 0));
     const o = c("proxyMapList"),
       u = o.querySelector(".proxy-map-table-wrap");
     u && (s.proxyMapScrollTop = u.scrollTop);
+    if (!n) {
+      o.innerHTML = "";
+      return;
+    }
     if (!r.length) {
       ((s.proxyMapScrollTop = 0),
         (o.className = "proxy-map-list empty"),
@@ -4026,11 +4094,11 @@ var ia = ln((an, sn) => {
     ),
       (c("importBtn").disabled = e),
       Y(copyProxyMapAll, W("copyProxyMapAll"), "\u590D\u5236\u4E2D", "\u590D\u5236\u5168\u90E8"),
-      (c("copyProxyMapAll").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+      (c("copyProxyMapAll").disabled = e || !Boolean(s.settings && s.settings.proxyMap) || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       c("copyProxyMapSocks5") &&
-        (c("copyProxyMapSocks5").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+        (c("copyProxyMapSocks5").disabled = e || !Boolean(s.settings && s.settings.proxyMap) || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       c("exportProxyMapCsv") &&
-        (c("exportProxyMapCsv").disabled = e || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
+        (c("exportProxyMapCsv").disabled = e || !Boolean(s.settings && s.settings.proxyMap) || !activeProxyMapItems(((n = s.lastState) == null ? void 0 : n.nodes) || []).length),
       Y(c("batchDelayTest"), W("batchDelayTest") || s.batchTesting, "\u6D4B\u8BD5\u4E2D", "\u6279\u91CF\u6D4B\u8BD5"),
       (c("batchDelayTest").disabled = e || s.batchTesting),
       (c("stopBatchTest").disabled = !Jt()),
@@ -4046,6 +4114,7 @@ var ia = ln((an, sn) => {
       c("startIperfDownload") && (c("startIperfDownload").disabled = e || s.iperfRunning),
       c("stopIperf") && (c("stopIperf").disabled = !s.iperfRunning),
       c("iperfTarget") && (c("iperfTarget").disabled = e || s.iperfRunning),
+      c("iperfNetworkMode") && (c("iperfNetworkMode").disabled = e || s.iperfRunning),
       c("iperfParallel") && (c("iperfParallel").disabled = e || s.iperfRunning));
     const t = e || s.testBusyKey.endsWith(":speed");
     ((c("speedTrafficMB").disabled = t),
@@ -5815,7 +5884,7 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       proxyMapStartPort: Number(c("proxyMapStartPort").value),
       proxyMapGroupIds: e,
       proxyMapGroupId: e[0] || "",
-      proxyMapDetour: c("proxyMapDetour") ? c("proxyMapDetour").checked : !1,
+      proxyMapDetour: !1,
       appProxy: c("appProxy").checked,
       appProxyTargets: Kt(s.settings.appProxyTargets || []),
       ruleSource: c("ruleSource").value,
@@ -5832,11 +5901,12 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
   }
   function Zr(e) {
     var r, i;
-    const a = Nt();
+    const a = Nt(),
+      nodes = ((i = s.lastState) == null ? void 0 : i.nodes) || [];
     ((s.settings.proxyMapGroupIds = a),
       (s.settings.proxyMapGroupId = a[0] || ""),
-      Gt(((r = s.lastState) == null ? void 0 : r.groups) || [], a),
-      It(((i = s.lastState) == null ? void 0 : i.nodes) || []));
+      Gt(((r = s.lastState) == null ? void 0 : r.groups) || [], a, nodes),
+      It(nodes));
   }
   function saveProxyMapGroupsOnly() {
     var e, t;
@@ -5853,22 +5923,46 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       s.settingsSaveRunning ? clearTimeout(s.settingsTimer) : tt(0),
       It(((t = s.lastState) == null ? void 0 : t.nodes) || []));
   }
-  function Gt(e, t) {
-    const n = c("proxyMapGroupText");
+  function Gt(e, t, nodesArg) {
+    var st;
+    const n = c("proxyMapGroupText"),
+      badge = c("proxyMapGroupBadge"),
+      groups = e || [],
+      allNodes = Array.isArray(nodesArg) ? nodesArg : (((st = s.lastState) == null ? void 0 : st.nodes) || []),
+      matchedCount = t.length
+        ? allNodes.filter((nd) => t.includes((nd && nd.groupId) || "default")).length
+        : allNodes.length;
     if (!t.length) {
       n.textContent = "全部分组";
+      n.title = `全部分组（共 ${matchedCount} 个节点）`;
+      if (badge) badge.textContent = `全部 · ${matchedCount}`;
       return;
     }
+    const names = t
+      .map((id) => {
+        const found = groups.find((r) => r.id === id);
+        return (found && found.name) || "";
+      })
+      .filter(Boolean);
     if (t.length === 1) {
-      const a = (e || []).find((r) => r.id === t[0]);
-      n.textContent = (a == null ? void 0 : a.name) || "1 个分组";
-      return;
+      n.textContent = names[0] || "1 个分组";
+    } else if (names.length <= 2) {
+      n.textContent = names.join("、");
+    } else {
+      n.textContent = `${names[0]} 等 ${t.length} 组`;
     }
-    n.textContent = String(t.length) + " 个分组";
+    n.title = `${names.join("、")}（共 ${matchedCount} 个节点）`;
+    if (badge) badge.textContent = `${t.length} 组 · ${matchedCount}`;
   }
   function wt(e) {
-    (c("proxyMapGroupMenu").classList.toggle("hidden", !e),
-      c("proxyMapGroupToggle").setAttribute("aria-expanded", String(e)));
+    const menu = c("proxyMapGroupMenu"),
+      toggle = c("proxyMapGroupToggle"),
+      field = c("proxyMapGroupSelect");
+    if (!menu || !toggle) return;
+    if (toggle.disabled && e) return;
+    (menu.classList.toggle("hidden", !e),
+      toggle.setAttribute("aria-expanded", String(e)),
+      field && field.classList.toggle("is-open", Boolean(e)));
   }
   function ue(e = 500) {
     const t = validateDirectDomains();
@@ -5983,7 +6077,6 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       xe(n, e.systemProxy, t.systemProxy, "系统代理"),
       xe(n, e.tun, t.tun, "TUN 代理"),
       xe(n, e.proxyMap, t.proxyMap, "代理映射"),
-      xe(n, Boolean(e.proxyMapDetour), Boolean(t.proxyMapDetour), "前置代理链"),
       xe(n, e.appProxy, t.appProxy, "全局代理应用"),
       xe(n, e.circuitBreaker !== !1, t.circuitBreaker !== !1, "智能分流熔断"),
       xe(n, e.faultPopupOnHidden !== !1, t.faultPopupOnHidden !== !1, "隐藏故障弹窗"),
@@ -6131,9 +6224,11 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
         (c("systemProxy").checked && ((c("tunProxy").checked = !1), (c("appProxy").checked = !1), Ke(s.settings.appProxyTargets || [])), ue(250));
       }),
       c("proxyMap").addEventListener("change", () => {
-        ue(0);
+        var e;
+        ((s.settings.proxyMap = c("proxyMap").checked),
+          It(((e = s.lastState) == null ? void 0 : e.nodes) || []),
+          ue(0));
       }),
-      we("proxyMapDetour"),
       c("appProxy").addEventListener("change", () => {
         const targets = s.settings.appProxyTargets || [];
         Ke(targets);
@@ -6158,6 +6253,9 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       }),
       document.addEventListener("click", () => {
         wt(!1);
+      }),
+      document.addEventListener("keydown", (e) => {
+        e.key === "Escape" && wt(!1);
       }),
       c("directDomains").addEventListener("input", () => {
         (validateDirectDomains(), ue(700));

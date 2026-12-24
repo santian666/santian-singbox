@@ -107,6 +107,7 @@ func (s *Store) load() error {
 		s.state.Settings.MixedPort = 20808
 	}
 	s.state.Settings.AutoStart = false
+	s.state.Settings.ProxyMapDetour = false
 	if !settingsKeyExists(data, "circuitBreaker") {
 		s.state.Settings.CircuitBreaker = true
 	}
