@@ -4293,6 +4293,18 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 		appRules = appProxyRouteRules(settings)
 	}
 	appOnly := appProxyOnlyTun(settings)
+	if !nodeSupportsIPv6(selected) {
+		v6GuardInbounds := []string{"mixed-in"}
+		if settings.Tun {
+			v6GuardInbounds = append(v6GuardInbounds, "tun-in")
+		}
+		rules = append(rules, map[string]interface{}{
+			"inbound":       v6GuardInbounds,
+			"domain":        slices.Clone(ipv6OnlyProbeDomains),
+			"domain_suffix": slices.Clone(ipv6OnlyProbeDomains),
+			"action":        "reject",
+		})
+	}
 	if settings.Tun {
 		if !nodeSupportsIPv6(selected) {
 			rules = append(rules, map[string]interface{}{
@@ -4314,7 +4326,10 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			tun := []string{"tun-in"}
 			guards := append(antiLeakRules(tun), map[string]interface{}{"inbound": tun, "network": "udp", "port": []int{443}, "action": "reject"})
 			if !nodeSupportsIPv6(selected) {
-				guards = append(guards, map[string]interface{}{"inbound": tun, "ip_version": 6, "action": "reject"})
+				guards = append(guards,
+					map[string]interface{}{"inbound": tun, "ip_version": 6, "action": "reject"},
+					map[string]interface{}{"inbound": tun, "domain": slices.Clone(ipv6OnlyProbeDomains), "domain_suffix": slices.Clone(ipv6OnlyProbeDomains), "action": "reject"},
+				)
 			}
 			for _, guard := range guards {
 				for _, key := range []string{"process_path", "process_path_regex"} {
@@ -5015,12 +5030,21 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	if settings.FakeDNS {
 		if settings.Tun {
 			if !nodeSupportsIPv6(selected) {
-				dnsRules = append(dnsRules, map[string]interface{}{
-					"inbound":    []string{"tun-in"},
-					"query_type": []string{"AAAA"},
-					"action":     "predefined",
-					"rcode":      "NOERROR",
-				})
+				dnsRules = append(dnsRules,
+					map[string]interface{}{
+						"inbound":    []string{"tun-in"},
+						"query_type": []string{"AAAA"},
+						"action":     "predefined",
+						"rcode":      "NOERROR",
+					},
+					map[string]interface{}{
+						"inbound":       []string{"tun-in"},
+						"domain":        slices.Clone(ipv6OnlyProbeDomains),
+						"domain_suffix": slices.Clone(ipv6OnlyProbeDomains),
+						"action":        "predefined",
+						"rcode":         "NOERROR",
+					},
+				)
 			}
 		} else {
 			dnsRules = append(dnsRules, map[string]interface{}{
@@ -5028,6 +5052,14 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 				"action":     "predefined",
 				"rcode":      "NOERROR",
 			})
+			if !nodeSupportsIPv6(selected) {
+				dnsRules = append(dnsRules, map[string]interface{}{
+					"domain":        slices.Clone(ipv6OnlyProbeDomains),
+					"domain_suffix": slices.Clone(ipv6OnlyProbeDomains),
+					"action":        "predefined",
+					"rcode":         "NOERROR",
+				})
+			}
 		}
 		dnsRules = append(dnsRules, map[string]interface{}{
 			"query_type": []string{"HTTPS", "SVCB"},
@@ -5239,6 +5271,19 @@ var windowsUpdateDirectSuffixes = []string{
 	"do.dsp.mp.microsoft.com",
 	"delivery.mp.microsoft.com",
 	"dl.ws.microsoft.com",
+}
+
+// 纯 IPv6 连通性与人机探测域名（真实权威 DNS 仅含 AAAA、无 A 记录）：
+// 当所选节点不支持 IPv6 时，禁止 FakeIP 为其伪造 198.18.x.x 假 IPv4 地址，并拦截直通代理请求，防止误撞纯 IPv4 住宅 SOCKS5 引发服务端熔断。
+var ipv6OnlyProbeDomains = []string{
+	"ipv6.msftconnecttest.com",
+	"ipv6.msftncsi.com",
+	"brunhild.challenges.cloudflare.com",
+	"ipv6.google.com",
+	"api6.ipify.org",
+	"ipv6.icanhazip.com",
+	"v6.ident.me",
+	"ipv6.whatismyip.akamai.com",
 }
 
 var intranetDomainSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "corp", "intra", "intranet"}

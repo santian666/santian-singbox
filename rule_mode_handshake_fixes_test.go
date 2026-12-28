@@ -75,10 +75,20 @@ func TestMinimalRuleModeSubtractionInvariants(t *testing.T) {
 				t.Fatalf("buildSingBoxConfig(%s) failed: %v", tc.name, err)
 			}
 
+			if hasGlobalModeBlockRule(cfg) {
+				t.Fatalf("hasGlobalModeBlockRule(%s) must remain false for runtime mode validator", tc.name)
+			}
+
 			routeRules := cfg["route"].(map[string]any)["rules"].([]map[string]any)
-			winUpdateDirectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx := -1, -1, -1, -1
+			v6ProbeRejectIdx, antiDetectIdx, winUpdateDirectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx := -1, -1, -1, -1, -1, -1
 			for i, r := range routeRules {
 				suffixes := configStringValues(r["domain_suffix"])
+				if v6ProbeRejectIdx < 0 && slices.Contains(suffixes, "ipv6.msftncsi.com") && slices.Contains(suffixes, "brunhild.challenges.cloudflare.com") && r["action"] == "reject" {
+					v6ProbeRejectIdx = i
+				}
+				if antiDetectIdx < 0 && slices.Contains(suffixes, "challenges.cloudflare.com") && r["outbound"] == "proxy" {
+					antiDetectIdx = i
+				}
 				if slices.Contains(suffixes, "ctldl.windowsupdate.com") && slices.Contains(suffixes, "do.dsp.mp.microsoft.com") && r["outbound"] == "direct" {
 					winUpdateDirectIdx = i
 				}
@@ -95,24 +105,33 @@ func TestMinimalRuleModeSubtractionInvariants(t *testing.T) {
 					geoIPIdx = i
 				}
 			}
-			if winUpdateDirectIdx < 0 || proxySetIdx < 0 || builtinDomainIdx < 0 || geoIPIdx < 0 {
-				t.Fatalf("missing expected route layers: winUpdate=%d proxy=%d builtin=%d geoip=%d",
-					winUpdateDirectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx)
+			if v6ProbeRejectIdx < 0 || antiDetectIdx < 0 || winUpdateDirectIdx < 0 || proxySetIdx < 0 || builtinDomainIdx < 0 || geoIPIdx < 0 {
+				t.Fatalf("missing expected route layers: v6Reject=%d anti=%d winUpdate=%d proxy=%d builtin=%d geoip=%d",
+					v6ProbeRejectIdx, antiDetectIdx, winUpdateDirectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx)
 			}
-			if !(winUpdateDirectIdx < proxySetIdx && proxySetIdx < builtinDomainIdx && builtinDomainIdx < geoIPIdx) {
-				t.Fatalf("invalid route priority order: winUpdate=%d proxy=%d builtin=%d geoip=%d",
-					winUpdateDirectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx)
+			if !(v6ProbeRejectIdx < winUpdateDirectIdx && winUpdateDirectIdx < antiDetectIdx && antiDetectIdx < proxySetIdx && proxySetIdx < builtinDomainIdx && builtinDomainIdx < geoIPIdx) {
+				t.Fatalf("invalid route priority order: v6Reject=%d winUpdate=%d anti=%d proxy=%d builtin=%d geoip=%d",
+					v6ProbeRejectIdx, winUpdateDirectIdx, antiDetectIdx, proxySetIdx, builtinDomainIdx, geoIPIdx)
 			}
 
 			dnsRules := cfg["dns"].(map[string]any)["rules"].([]map[string]any)
-			dnsWinUpdateIdx, dnsProxyIdx := -1, -1
+			dnsV6NoDataIdx, dnsCloudflareFakeIdx, dnsWinUpdateIdx, dnsProxyIdx, dnsFakeIPAllIdx := -1, -1, -1, -1, -1
 			for i, r := range dnsRules {
 				suffixes := configStringValues(r["domain_suffix"])
+				if dnsV6NoDataIdx < 0 && slices.Contains(suffixes, "ipv6.msftncsi.com") && slices.Contains(suffixes, "brunhild.challenges.cloudflare.com") && r["action"] == "predefined" && r["rcode"] == "NOERROR" {
+					dnsV6NoDataIdx = i
+				}
+				if dnsCloudflareFakeIdx < 0 && slices.Contains(suffixes, "challenges.cloudflare.com") {
+					dnsCloudflareFakeIdx = i
+				}
 				if dnsWinUpdateIdx < 0 && slices.Contains(suffixes, "ctldl.windowsupdate.com") && r["server"] == "direct-dns" {
 					dnsWinUpdateIdx = i
 				}
 				if dnsProxyIdx < 0 && r["rule_set"] == "loyalsoldier-proxy" {
 					dnsProxyIdx = i
+				}
+				if dnsFakeIPAllIdx < 0 && r["server"] == "fakeip" && r["domain_suffix"] == nil && r["rule_set"] == nil {
+					dnsFakeIPAllIdx = i
 				}
 				if slices.Contains(suffixes, "wps.cn") && r["action"] == "evaluate" {
 					t.Fatalf("DirectDomains must remain a single direct route without 800ms evaluate amplification: %v", r)
@@ -120,6 +139,16 @@ func TestMinimalRuleModeSubtractionInvariants(t *testing.T) {
 			}
 			if dnsWinUpdateIdx < 0 || dnsProxyIdx < 0 || dnsWinUpdateIdx >= dnsProxyIdx {
 				t.Fatalf("expected Windows Update direct-dns rule (%d) before loyalsoldier-proxy (%d)", dnsWinUpdateIdx, dnsProxyIdx)
+			}
+			if tc.tun {
+				if dnsV6NoDataIdx < 0 || dnsCloudflareFakeIdx < 0 || dnsFakeIPAllIdx < 0 {
+					t.Fatalf("expected TUN IPv6-only probe NODATA DNS rule before FakeIP rules (v6NoData=%d cf=%d fakeAll=%d)",
+						dnsV6NoDataIdx, dnsCloudflareFakeIdx, dnsFakeIPAllIdx)
+				}
+				if !(dnsV6NoDataIdx < dnsCloudflareFakeIdx && dnsV6NoDataIdx < dnsWinUpdateIdx && dnsV6NoDataIdx < dnsFakeIPAllIdx) {
+					t.Fatalf("IPv6-only probe NODATA rule (%d) must precede challenges.cloudflare.com (%d), msftncsi (%d), and global fakeip (%d)",
+						dnsV6NoDataIdx, dnsCloudflareFakeIdx, dnsWinUpdateIdx, dnsFakeIPAllIdx)
+				}
 			}
 
 			if hasCore {
@@ -147,6 +176,50 @@ func TestShutdownClosedNetworkConnectionDowngradedToInfo(t *testing.T) {
 	for _, e := range logger.Logs() {
 		if e.Level == "ERROR" {
 			t.Fatalf("shutdown 'use of closed network connection' when core is stopped should be INFO, got ERROR: %+v", e)
+		}
+	}
+}
+
+func TestIPv6CapableNodePreservesIPv6ProbeDomains(t *testing.T) {
+	wgV6 := Node{
+		ID:      "wg-v6",
+		Name:    "WG-DualStack",
+		Type:    "wireguard",
+		Address: "198.51.100.9",
+		Port:    51820,
+		Outbound: map[string]any{
+			"type":            "wireguard",
+			"server":          "198.51.100.9",
+			"server_port":     51820,
+			"local_address":   []string{"10.0.0.2/32", "fd00::2/128"},
+			"private_key":     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"peer_public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+		},
+	}
+	if !nodeSupportsIPv6(wgV6) {
+		t.Fatal("expected WireGuard dual-stack node to report nodeSupportsIPv6=true")
+	}
+	state := PersistState{
+		Nodes:      []Node{wgV6},
+		SelectedID: wgV6.ID,
+		Settings: Settings{
+			Mode:      "global",
+			Tun:       true,
+			MixedPort: 20808,
+		},
+	}
+	cfg, err := buildSingBoxConfig(state, wgV6, "", false, defaultAutoDNSPlan())
+	if err != nil {
+		t.Fatalf("buildSingBoxConfig(wgV6) failed: %v", err)
+	}
+	for _, r := range cfg["route"].(map[string]any)["rules"].([]map[string]any) {
+		if slices.Contains(configStringValues(r["domain_suffix"]), "ipv6.msftncsi.com") && r["action"] == "reject" {
+			t.Fatalf("IPv6-capable node must not reject IPv6 probe domains: %v", r)
+		}
+	}
+	for _, r := range cfg["dns"].(map[string]any)["rules"].([]map[string]any) {
+		if slices.Contains(configStringValues(r["domain_suffix"]), "ipv6.msftncsi.com") && r["action"] == "predefined" {
+			t.Fatalf("IPv6-capable node must not predefined-NODATA IPv6 probe domains: %v", r)
 		}
 	}
 }
