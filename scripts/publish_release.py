@@ -96,7 +96,8 @@ def main():
     dist_dir = os.path.join(os.path.dirname(__file__), "..", "dist")
     files_to_upload = [
         "SanTian-Singbox.zip",
-        "SanTian-Singbox-windows-amd64.zip"
+        "SanTian-Singbox-windows-amd64.zip",
+        "SanTian-Singbox-windows-amd64-setup.exe"
     ]
 
     for fname in files_to_upload:
@@ -127,6 +128,7 @@ def main():
         with open(fpath, "rb") as af:
             file_data = af.read()
 
+        content_type = "application/zip" if fname.lower().endswith(".zip") else "application/octet-stream"
         up_req = urllib.request.Request(
             f"{upload_url}?name={fname}",
             data=file_data,
@@ -134,7 +136,7 @@ def main():
                 "Authorization": f"token {token}",
                 "User-Agent": "SanTian-Singbox-Uploader",
                 "Accept": "application/vnd.github+json",
-                "Content-Type": "application/zip",
+                "Content-Type": content_type,
                 "Content-Length": str(size)
             },
             method="POST"

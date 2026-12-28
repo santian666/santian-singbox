@@ -198,6 +198,10 @@ export function Stop() {
   return window['go']['main']['App']['Stop']();
 }
 
+export function StopGroupNodeTest(arg1) {
+  return window['go']['main']['App']['StopGroupNodeTest'](arg1);
+}
+
 export function StopIperf3() {
   return window['go']['main']['App']['StopIperf3']();
 }

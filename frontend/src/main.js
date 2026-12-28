@@ -1362,6 +1362,11 @@ var ia = ln((an, sn) => {
       ? window.go.main.App.TestGroupNodesWithMode(e, t || "tcp")
       : window.go.main.App.TestGroupNodes(e);
   }
+  function StopGroupNodeTestApi(e) {
+    return window.go?.main?.App?.StopGroupNodeTest
+      ? window.go.main.App.StopGroupNodeTest(e || "")
+      : Promise.resolve(!1);
+  }
   function Sn(e, t) {
     return window.go.main.App.TestNodeWithMode
       ? window.go.main.App.TestNodeWithMode(e, t || "tcp")
@@ -1662,8 +1667,7 @@ var ia = ln((an, sn) => {
                 <input id="autoFailoverSwitch" type="checkbox" />
                 <span class="toggle-ui" aria-hidden="true"></span>
               </label>
-              <input id="nodeSearchInput" class="node-search-input" type="search" placeholder="搜索节点名称" autocomplete="off" />
-              <button id="nodeSearchBtn" class="ghost small node-search-btn" type="button">搜索</button>
+              <input id="nodeSearchInput" class="node-search-input" type="search" aria-label="搜索节点名称" placeholder="即输即搜节点名称" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
               <button id="deleteGroupModeBtn" class="ghost small delete-group-mode-btn" type="button">删除分组</button>
               <button id="addGroupBtn" class="ghost small add-group-btn" type="button">添加分组</button>
               <button id="exportBackupBtn" class="ghost small backup-btn" type="button">导出备份</button>
@@ -1758,12 +1762,12 @@ var ia = ln((an, sn) => {
           <option value="udp">UDP</option>
           <option value="error">错误连接</option>
         </select>
-        <select id="connectionRule" class="filter-select">
+        <select id="connectionRule" class="filter-select" aria-label="规则类型筛选">
           <option value="all">规则类型</option>
           <option value="proxy">代理</option>
           <option value="direct">直连</option>
-          <option value="block">拦截 (Block)</option>
-          <option value="final">Final</option>
+          <option value="block">已拦截</option>
+          <option value="final">兜底规则</option>
           <option value="error">错误</option>
         </select>
       </section>
@@ -1944,7 +1948,7 @@ var ia = ln((an, sn) => {
         <section class="panel tester-panel">
           <div class="panel-head">
             <h2>本地测速</h2>
-            <span class="muted">Ookla Speedtest CLI</span>
+            <span class="muted">宽带直连与当前网络上下行测速</span>
           </div>
           <div class="local-speedtest-summary">
             <div>
@@ -2008,72 +2012,40 @@ var ia = ln((an, sn) => {
           </div>
           <div class="toolbox-grid">
             <button id="flushDnsCacheTool" class="toolbox-action" data-network-tool="flush_dns" type="button">
-              <strong>清理电脑 DNS 缓存</strong>
-              <span>刷新系统、内核与测速缓存</span>
+              <strong>清理 DNS 缓存</strong>
+              <span>刷新系统、内核与测速解析缓存</span>
             </button>
-            <button id="repairWinsockTool" class="toolbox-action" data-network-tool="repair_winsock" type="button">
-              <strong>Winsock/LSP 修复</strong>
-              <span>修复网络套接字</span>
-            </button>
-            <button id="resetTcpIpTool" class="toolbox-action" data-network-tool="reset_tcpip" type="button">
-              <strong>TCP/IP 协议栈重置</strong>
-              <span>修复 IP 协议异常</span>
-            </button>
-            <button id="renewDhcpTool" class="toolbox-action" data-network-tool="renew_dhcp" type="button">
-              <strong>刷新 DHCP 租约</strong>
-              <span>重新获取 IP 地址</span>
-            </button>
-            <button id="clearProxyTool" class="toolbox-action" data-network-tool="clear_proxy" type="button">
-              <strong>清除代理设置</strong>
-              <span>关闭系统代理</span>
-            </button>
-            <button id="networkResetTool" class="toolbox-action" data-network-tool="network_reset" type="button">
-              <strong>重置网络</strong>
-              <span>打开网络重置</span>
-            </button>
-            <button id="checkSystemProxyTool" class="toolbox-action" data-network-tool="check_system_proxy" type="button">
-              <strong>检查系统代理</strong>
-              <span>查看 Windows 代理设置</span>
-            </button>
-            <button id="checkWinHttpProxyTool" class="toolbox-action" data-network-tool="check_winhttp_proxy" type="button">
-              <strong>检查 WinHTTP 代理</strong>
-              <span>查看系统服务代理</span>
-            </button>
-            <button id="checkLocalProxyPortTool" class="toolbox-action" data-network-tool="check_local_proxy_port" type="button">
-              <strong>检查本地代理端口</strong>
-              <span>确认端口是否监听</span>
-            </button>
-            <button id="repairProxyResidualTool" class="toolbox-action" data-network-tool="repair_proxy_residual" type="button">
-              <strong>清理代理残留</strong>
-              <span>清理系统代理和环境变量</span>
+            <button id="cleanAllProxyResidualTool" class="toolbox-action" data-network-tool="clean_all_proxy_residual" type="button">
+              <strong>全面清理代理残留</strong>
+              <span>清除系统代理、WinHTTP、环境变量与 Git 代理</span>
             </button>
             <button id="cleanupTunResidualTool" class="toolbox-action" data-network-tool="cleanup_tun_residual" type="button">
               <strong>清理 TUN 残留</strong>
-              <span>清理虚拟网卡路由 DNS</span>
+              <span>清理残留虚拟网卡、路由与防漏规则</span>
+            </button>
+            <button id="diagnoseProxyEnvTool" class="toolbox-action" data-network-tool="diagnose_proxy_env" type="button">
+              <strong>代理与端口环境自检</strong>
+              <span>检查本地端口监听、系统代理与服务代理状态</span>
+            </button>
+            <button id="killOccupiedPortTool" class="toolbox-action" data-network-tool="kill_occupied_port" type="button">
+              <strong>释放被占用的代理端口</strong>
+              <span>排查并释放本地代理与映射端口冲突</span>
+            </button>
+            <button id="repairNetworkStackTool" class="toolbox-action" data-network-tool="repair_network_stack" type="button">
+              <strong>Winsock 与协议栈修复</strong>
+              <span>修复网络套接字与 TCP/IP 协议异常</span>
             </button>
             <button id="syncTimeTool" class="toolbox-action" data-network-tool="sync_time" type="button">
-              <strong>系统时间 NTP 校验与对时</strong>
-              <span>修复节点连接/TLS因时间偏差失效</span>
+              <strong>系统时间 NTP 对时</strong>
+              <span>校准电脑时间，修复节点 TLS 握手失效</span>
             </button>
             <button id="repairUwpLoopbackTool" class="toolbox-action" data-network-tool="repair_uwp_loopback" type="button">
               <strong>UWP 应用回环代理免除</strong>
-              <span>解决微软商店/Xbox/Copilot代理不可用</span>
-            </button>
-            <button id="killOccupiedPortTool" class="toolbox-action" data-network-tool="kill_occupied_port" type="button">
-              <strong>释放被占用的本地代理端口</strong>
-              <span>排查并强制释放 20808/52001 端口冲突</span>
-            </button>
-            <button id="clearTerminalGitProxyTool" class="toolbox-action" data-network-tool="clear_terminal_git_proxy" type="button">
-              <strong>清理终端与 Git 代理残留</strong>
-              <span>清除 CMD/PowerShell/Git 全局代理配置</span>
+              <span>解决微软商店、Xbox 等系统应用无法走代理</span>
             </button>
             <button id="fixFirewallRuleTool" class="toolbox-action" data-network-tool="fix_firewall_rule" type="button">
               <strong>Windows 防火墙放行修复</strong>
               <span>重新放行 sing-box 内核入站与出站通信</span>
-            </button>
-            <button id="toggleIpv6Tool" class="toolbox-action" data-network-tool="toggle_ipv6" type="button">
-              <strong>IPv6 诊断与一键开关</strong>
-              <span>排查 IPv6 绕过代理或 DNS 泄露并一键切换</span>
             </button>
           </div>
         </section>
@@ -2318,27 +2290,9 @@ var ia = ln((an, sn) => {
     true,
   );
 
-  [
-    ["flushDnsCacheTool", "flush_dns"],
-    ["repairWinsockTool", "repair_winsock"],
-    ["resetTcpIpTool", "reset_tcpip"],
-    ["renewDhcpTool", "renew_dhcp"],
-    ["clearProxyTool", "clear_proxy"],
-    ["networkResetTool", "network_reset"],
-    ["checkSystemProxyTool", "check_system_proxy"],
-    ["checkWinHttpProxyTool", "check_winhttp_proxy"],
-    ["checkLocalProxyPortTool", "check_local_proxy_port"],
-    ["repairProxyResidualTool", "repair_proxy_residual"],
-    ["cleanupTunResidualTool", "cleanup_tun_residual"],
-    ["syncTimeTool", "sync_time"],
-    ["repairUwpLoopbackTool", "repair_uwp_loopback"],
-    ["killOccupiedPortTool", "kill_occupied_port"],
-    ["clearTerminalGitProxyTool", "clear_terminal_git_proxy"],
-    ["fixFirewallRuleTool", "fix_firewall_rule"],
-    ["toggleIpv6Tool", "toggle_ipv6"],
-  ].forEach(([id, tool]) => {
-    const button = document.getElementById(id);
-    if (button) button.addEventListener("click", () => runNetworkTool(tool));
+  document.querySelectorAll("[data-network-tool]").forEach((button) => {
+    const tool = button.dataset.networkTool;
+    if (tool) button.addEventListener("click", () => runNetworkTool(tool));
   });
   async function Me(force = !1) {
     if (!force && (s.uiPaused || document.hidden)) return;
@@ -2802,9 +2756,10 @@ var ia = ln((an, sn) => {
         const i = nodeCountByGroup.get(r.id) || 0,
           o = r.id === s.activeGroupId,
           u = r.id === s.testingGroupId,
+          otherTesting = Boolean(s.testingGroupId && !u),
           b = W(`deleteGroup:${r.id}`),
           S = W(`copyGroup:${r.id}`),
-          C = Boolean(s.busyKey || s.testingGroupId),
+          C = Boolean(s.busyKey),
           O = rawCountByGroup.get(r.id) || 0,
           D = r.id !== "default" && !C;
         const gid = m(r.id);
@@ -2818,8 +2773,8 @@ var ia = ln((an, sn) => {
           <div class="group-actions">
             <div class="group-buttons with-copy">
               <button class="${S ? "is-busy" : ""}" data-group-copy="${gid}" title="复制 ${O} 条链接" ${C ? "disabled" : ""}>${S ? "复制中" : "复制"}</button>
-              <button class="${u ? "is-busy" : ""}" data-group-test="${gid}" ${i === 0 || C ? "disabled" : ""}>${u ? "测试中" : "测试"}</button>
-              <button class="${b ? "is-busy" : ""}" data-group-delete="${gid}" ${r.id === "default" || C ? "disabled" : ""}>删除</button>
+              <button class="${u ? "is-busy danger-action" : ""}" data-group-test="${gid}" title="${u ? "点击随时停止该分组测速" : "测试该分组节点延迟"}" ${!u && (i === 0 || otherTesting) ? "disabled" : ""}>${u ? "停止" : "测试"}</button>
+              <button class="${b ? "is-busy" : ""}" data-group-delete="${gid}" ${r.id === "default" || C || u ? "disabled" : ""}>删除</button>
             </div>
             <span class="rate-pill">上传 ${Ne(r.uploadRate)}/s / 下载 ${Ne(r.downloadRate)}/s</span>
           </div>
@@ -2919,29 +2874,40 @@ var ia = ln((an, sn) => {
         });
       }),
       n.querySelectorAll("[data-group-test]").forEach((r) => {
-        r.addEventListener("click", () =>
-          H(
-            "groupTest",
-            "正在测试分组",
-            async () => {
-              ((s.activeGroupId = r.dataset.groupTest), Oe(e, t), (s.testingGroupId = r.dataset.groupTest), Oe(e, t));
-              const o = await showDelayMetricDialog({
-                title: "选择分组测速方式",
-                message: "请选择本次分组批量测速的延迟类型。",
-              });
-              if (!o) {
-                s.testingGroupId = "";
-                return;
-              }
-              const i = await Tn(r.dataset.groupTest, o);
-              (P(`${o === "real" ? "真连接延迟" : "TCP延迟"}已测 ${i.tested} 个，失败 ${i.failed} 个`),
-                (s.testingGroupId = ""));
-            },
-            () => {
-              s.testingGroupId = "";
-            },
-          ),
-        );
+        r.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const gid = r.dataset.groupTest;
+          if (!gid) return;
+          if (s.testingGroupId === gid) {
+            await StopGroupNodeTestApi(gid);
+            s.testingGroupId = "";
+            ne();
+            Oe(e, t);
+            P("已停止分组测速");
+            return;
+          }
+          if (s.testingGroupId) return;
+          const o = await showDelayMetricDialog({
+            title: "选择分组测速方式",
+            message: "请选择本次分组批量测速的延迟类型。",
+          });
+          if (!o) return;
+          s.testingGroupId = gid;
+          ne();
+          Oe((s.lastState && s.lastState.groups) || e, (s.lastState && s.lastState.nodes) || t);
+          try {
+            const i = await Tn(gid, o);
+            if (!i?.stopped) {
+              P(`${o === "real" ? "真连接延迟" : "TCP延迟"}已测 ${i?.tested || 0} 个，失败 ${i?.failed || 0} 个`);
+            }
+          } catch (err) {
+            P(J(err));
+          } finally {
+            if (s.testingGroupId === gid) s.testingGroupId = "";
+            ne();
+            await Me(!0).catch(() => {});
+          }
+        });
       }),
       n.querySelectorAll("[data-group-copy]").forEach((r) => {
         r.addEventListener("click", () =>
@@ -3534,7 +3500,9 @@ var ia = ln((an, sn) => {
         O = Ie(n.downloadMbps, "Mbps"),
         G = Ie(n.uploadMbps, "Mbps");
       const protoLabel = formatProtocolLabel(n.type);
-      return `<tr class="${r ? "testing-row" : ""}" data-test-row="${a}"><td class="test-address"><span class="copy-value" data-copy-value="${m(i)}" title="点击复制 ${m(i)}">${m(i)}</span></td><td><span class="chip copy-value" data-copy-value="${m(protoLabel)}" title="点击复制 ${m(protoLabel)}">${m(protoLabel)}</span></td><td><span class="chip copy-value" data-copy-value="${m(n.country)}" title="点击复制 ${m(n.country)}">${m(n.country)}</span></td><td class="test-name"><strong class="copy-value" data-copy-value="${m(n.name)}" title="点击复制 ${m(n.name)}">${m(n.name)}</strong></td><td><span class="${Ae(n.pingMs)}" data-raw-retest="${a}" data-retest-metric="ping" title="${r || s.batchTesting ? "测试中" : "点击重新测试 Ping 延迟"}" style="cursor:${r || s.batchTesting ? "default" : "pointer"}">${m(S)}</span></td><td><span class="${Ae(n.urlDelayMs)}" data-raw-retest="${a}" data-retest-metric="url" title="${r || s.batchTesting ? "测试中" : "点击重新测试 URL 延迟"}" style="cursor:${r || s.batchTesting ? "default" : "pointer"}">${m(C)}</span></td><td><span class="${ra(n.outboundIp)} copy-value" data-copy-value="${m(N)}" title="点击复制 ${m(N)}">${m(N)}</span></td><td><span class="${Ae(n.downloadMbps)} copy-value" data-copy-value="${m(O)}" title="点击复制 ${m(O)}">${m(O)}</span></td><td><span class="${Ae(n.uploadMbps)} copy-value" data-copy-value="${m(G)}" title="点击复制 ${m(G)}">${m(G)}</span></td><td><span class="test-status ${u ? "bad" : ""} copy-value" data-copy-value="${m(o)}" title="点击复制 ${m(o)}">${m(o)}</span></td><td><div class="test-actions"><button class="${b ? "is-busy" : ""}" data-raw-speed="${a}" ${r || s.batchTesting ? "disabled" : ""}>${b ? "测试中" : "测试"}</button></div></td></tr>`;
+      const rawErrHint = n.error ? String(n.error).replace(/^Error:\s*/i, "").trim() : "";
+      const statusTitle = rawErrHint && rawErrHint !== o ? `${o}（原始详情：${rawErrHint}）` : `点击复制 ${o}`;
+      return `<tr class="${r ? "testing-row" : ""}" data-test-row="${a}"><td class="test-address"><span class="copy-value" data-copy-value="${m(i)}" title="点击复制 ${m(i)}">${m(i)}</span></td><td><span class="chip copy-value" data-copy-value="${m(protoLabel)}" title="点击复制 ${m(protoLabel)}">${m(protoLabel)}</span></td><td><span class="chip copy-value" data-copy-value="${m(n.country)}" title="点击复制 ${m(n.country)}">${m(n.country)}</span></td><td class="test-name"><strong class="copy-value" data-copy-value="${m(n.name)}" title="点击复制 ${m(n.name)}">${m(n.name)}</strong></td><td><span class="${Ae(n.pingMs)}" data-raw-retest="${a}" data-retest-metric="ping" title="${r || s.batchTesting ? "测试中" : "点击重新测试 Ping 延迟"}" style="cursor:${r || s.batchTesting ? "default" : "pointer"}">${m(S)}</span></td><td><span class="${Ae(n.urlDelayMs)}" data-raw-retest="${a}" data-retest-metric="url" title="${r || s.batchTesting ? "测试中" : "点击重新测试 URL 延迟"}" style="cursor:${r || s.batchTesting ? "default" : "pointer"}">${m(C)}</span></td><td><span class="${ra(n.outboundIp)} copy-value" data-copy-value="${m(N)}" title="点击复制 ${m(N)}">${m(N)}</span></td><td><span class="${Ae(n.downloadMbps)} copy-value" data-copy-value="${m(O)}" title="点击复制 ${m(O)}">${m(O)}</span></td><td><span class="${Ae(n.uploadMbps)} copy-value" data-copy-value="${m(G)}" title="点击复制 ${m(G)}">${m(G)}</span></td><td><span class="test-status ${u ? "bad" : ""} copy-value" data-copy-value="${m(rawErrHint || o)}" title="${m(statusTitle)}">${m(o)}</span></td><td><div class="test-actions"><button class="${b ? "is-busy" : ""}" data-raw-speed="${a}" ${r || s.batchTesting ? "disabled" : ""}>${b ? "测试中" : "测试"}</button></div></td></tr>`;
     });
     const sortIcon = (k) =>
       s.batchSortKey === k
@@ -3819,11 +3787,12 @@ var ia = ln((an, sn) => {
     const i = (o) => {
       const isErr = isErrorLikeLog(o);
       const u = isErr ? "level error" : "level info";
+      const hint = isErr ? summarizeProxyErrorCN(o.text, !0) : "";
       return `
         <div class="${isErr ? "log-row error" : "log-row"}">
           <time>${m(o.time)}</time>
           <span class="${u}">[${m(o.level || "INFO")}]</span>
-          <code>${m(o.text)}</code>
+          <code>${hint ? `<strong class="log-cn-hint">【${m(hint)}】</strong> ` : ""}${m(o.text)}</code>
         </div>
       `;
     };
@@ -5960,6 +5929,13 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       field = c("proxyMapGroupSelect");
     if (!menu || !toggle) return;
     if (toggle.disabled && e) return;
+    if (e) {
+      const rect = toggle.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      menu.classList.toggle("flip-up", spaceBelow < 250 && rect.top > spaceBelow);
+    } else {
+      menu.classList.remove("flip-up");
+    }
     (menu.classList.toggle("hidden", !e),
       toggle.setAttribute("aria-expanded", String(e)),
       field && field.classList.toggle("is-open", Boolean(e)));
@@ -6299,27 +6275,27 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       ),
       c("themeToggle").addEventListener("click", toggleTheme),
       c("nodeInput").addEventListener("input", _e));
+    let nodeSearchTimer = 0;
     const runNodeSearch = () => {
         var e, t;
-        ((s.nodeSearchQuery = String(c("nodeSearchInput").value || "")
+        const nextQuery = String(c("nodeSearchInput").value || "")
           .trim()
-          .toLowerCase()),
+          .toLowerCase();
+        if (s.nodeSearchQuery === nextQuery) return;
+        ((s.nodeSearchQuery = nextQuery),
           Ce(
             ((e = s.lastState) == null ? void 0 : e.nodes) || [],
             ((t = s.lastState) == null ? void 0 : t.selectedId) || "",
           ));
       },
-      clearNodeSearchIfEmpty = () => {
-        var e, t;
-        String(c("nodeSearchInput").value || "").trim() ||
-          !s.nodeSearchQuery ||
-          ((s.nodeSearchQuery = ""),
-          Ce(
-            ((e = s.lastState) == null ? void 0 : e.nodes) || [],
-            ((t = s.lastState) == null ? void 0 : t.selectedId) || "",
-          ));
+      scheduleNodeSearch = (immediate = !1) => {
+        clearTimeout(nodeSearchTimer);
+        if (immediate) {
+          runNodeSearch();
+          return;
+        }
+        nodeSearchTimer = window.setTimeout(runNodeSearch, 80);
       };
-    c("nodeSearchBtn").addEventListener("click", runNodeSearch);
     const updateAutoFailoverUI = (af) => {
       const sw = c("autoFailoverSwitch");
       if (sw) sw.checked = af;
@@ -6349,9 +6325,21 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
     c("autoFailoverSwitch") &&
       c("autoFailoverSwitch").addEventListener("change", (e) => toggleAutoFailover(e.target.checked));
     c("autoFailoverBtn") && c("autoFailoverBtn").addEventListener("click", () => toggleAutoFailover());
-    (c("nodeSearchInput").addEventListener("input", clearNodeSearchIfEmpty),
+    (c("nodeSearchInput").addEventListener("input", (e) => {
+      if (e.isComposing) return;
+      scheduleNodeSearch(!String(c("nodeSearchInput").value || "").trim());
+    }),
+      c("nodeSearchInput").addEventListener("compositionend", () => scheduleNodeSearch(!0)),
       c("nodeSearchInput").addEventListener("keydown", (e) => {
-        e.key === "Enter" && (e.preventDefault(), runNodeSearch());
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          scheduleNodeSearch(!0);
+        } else if (e.key === "Escape" && c("nodeSearchInput").value) {
+          e.preventDefault();
+          c("nodeSearchInput").value = "";
+          scheduleNodeSearch(!0);
+        }
       }),
       c("addGroupBtn").addEventListener("click", () => {
         ((s.deletingGroupMode = !1),
@@ -6583,7 +6571,8 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       c("startMTR").addEventListener("click", nt),
       c("stopMTR").addEventListener("click", Xr),
       c("mtrTarget").addEventListener("keydown", (e) => {
-        e.key === "Enter" && nt();
+        if (e.isComposing || e.keyCode === 229) return;
+        e.key === "Enter" && (e.preventDefault(), nt());
       }),
       c("clearMTROutput").addEventListener("click", () => {
         ((s.mtrOutput = []), ot());
@@ -7206,10 +7195,52 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
             ? "\u5F02\u5E38"
             : e.status || "\u672A\u6D4B";
   }
+  function summarizeProxyErrorCN(raw, onlyWhenEnglish = !1) {
+    const sText = String(raw || "").trim();
+    if (!sText) return "";
+    const lower = sText.toLowerCase();
+    if (lower.includes("username/password authentication failed") || lower.includes("authentication failed") || lower.includes("auth failure")) {
+      return "账号或密码错误";
+    }
+    if (lower.includes("outbound circuit open") || lower.includes("socks5 unreachable")) {
+      return "服务端熔断冷却中";
+    }
+    if (lower.includes("no route to internet") || lower.includes("network is unreachable")) {
+      return "本机外网未连通";
+    }
+    if (lower.includes("dns: exchange failed") || (lower.includes("lookup ") && lower.includes("deadline exceeded"))) {
+      return "DNS 解析超时";
+    }
+    if (lower.includes("no such host") || lower.includes("nxdomain") || lower.includes("empty result") || lower.includes("servfail")) {
+      return "域名不存在或无法解析";
+    }
+    if (lower.includes("connection refused") || lower.includes("actively refused")) {
+      return "目标端口拒绝连接";
+    }
+    if (lower.includes("tls:") || lower.includes("certificate") || lower.includes("x509:") || lower.includes("handshake failure")) {
+      return "TLS 证书或握手失败";
+    }
+    if (lower.includes("failed to create session") && (lower.includes("forcibly closed") || lower.endsWith("eof") || lower.includes(": eof"))) {
+      return "节点中转或落地握手中断";
+    }
+    if (lower.includes("forcibly closed") || lower.includes("connection reset by peer")) {
+      return "连接被远端强制重置";
+    }
+    if (lower.includes("i/o timeout") || lower.includes("context deadline exceeded") || lower.includes("client.timeout") || lower === "timeout") {
+      return "连接响应超时";
+    }
+    if (lower === "eof" || lower.endsWith(": eof") || lower.includes("unexpected eof")) {
+      return "远端提前断开连接";
+    }
+    if (onlyWhenEnglish) return "";
+    return "";
+  }
   function en(e) {
     const t = String(e || "测试失败")
       .replace(/^Error:\s*/i, "")
       .trim();
+    const cn = summarizeProxyErrorCN(t, !1);
+    if (cn) return cn;
     return t.length > 32 ? t.slice(0, 32) + "..." : t;
   }
   function tn(e) {

@@ -1520,8 +1520,8 @@ body.node-batch-mode .export-group-btn {
 }
 
 .node-search-input {
-  width: 150px;
-  min-width: 132px;
+  width: 172px;
+  min-width: 140px;
   height: 30px;
   padding: 0 10px;
   border: 1px solid var(--line);
@@ -1535,11 +1535,6 @@ body.node-batch-mode .export-group-btn {
 .node-search-input:focus {
   border-color: #93c5fd;
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
-}
-
-.node-search-btn {
-  width: 54px;
-  min-width: 54px;
 }
 
 .auto-failover-switch {
@@ -2565,8 +2560,28 @@ textarea {
 
 .toolbox-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+
+@media (max-width: 860px) {
+  .toolbox-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.log-cn-hint {
+  font-weight: 600;
+  color: #dc2626;
+}
+
+body[data-theme="dark"] .log-cn-hint {
+  color: #fca5a5;
+}
+
+.proxy-map-group-menu.flip-up {
+  top: auto;
+  bottom: calc(100% + 6px);
 }
 
 .toolbox-action {

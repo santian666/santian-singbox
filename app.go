@@ -115,6 +115,8 @@ type App struct {
 	directDNSChecker            *directDNSHealthChecker
 	batchTestMu                 sync.Mutex
 	currentBatchJob             *batchTestJobRunner
+	groupTestMu                 sync.Mutex
+	groupTestCancels            map[string]context.CancelFunc
 	exitInfoMu                  sync.Mutex
 	exitIP                      string
 	exitCountry                 string
@@ -2187,6 +2189,63 @@ func (a *App) TestGroupNodes(groupID string) (result map[string]interface{}, err
 	return a.TestGroupNodesWithMode(groupID, "tcp")
 }
 
+func (a *App) registerGroupTestCancel(groupID string) (context.Context, func()) {
+	baseCtx := context.Background()
+	if a != nil && a.ctx != nil {
+		baseCtx = a.ctx
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	if a == nil || groupID == "" {
+		return ctx, cancel
+	}
+	a.groupTestMu.Lock()
+	if a.groupTestCancels == nil {
+		a.groupTestCancels = make(map[string]context.CancelFunc)
+	}
+	if prev, ok := a.groupTestCancels[groupID]; ok && prev != nil {
+		prev()
+	}
+	a.groupTestCancels[groupID] = cancel
+	a.groupTestMu.Unlock()
+	cleanup := func() {
+		cancel()
+		a.groupTestMu.Lock()
+		delete(a.groupTestCancels, groupID)
+		a.groupTestMu.Unlock()
+	}
+	return ctx, cleanup
+}
+
+func (a *App) StopGroupNodeTest(groupID string) bool {
+	if a == nil {
+		return false
+	}
+	groupID = strings.TrimSpace(groupID)
+	a.groupTestMu.Lock()
+	var cancels []context.CancelFunc
+	if groupID == "" {
+		for k, fn := range a.groupTestCancels {
+			if fn != nil {
+				cancels = append(cancels, fn)
+			}
+			delete(a.groupTestCancels, k)
+		}
+	} else if fn, ok := a.groupTestCancels[groupID]; ok {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+		delete(a.groupTestCancels, groupID)
+	}
+	a.groupTestMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if len(cancels) > 0 && a.logger != nil {
+		a.logger.Info("已停止分组节点测速")
+	}
+	return len(cancels) > 0
+}
+
 func (a *App) TestGroupNodesWithMode(groupID string, mode string) (result map[string]interface{}, err error) {
 	defer a.recoverError("测试节点组", &err)
 	if a.store == nil {
@@ -2208,7 +2267,9 @@ func (a *App) TestGroupNodesWithMode(groupID string, mode string) (result map[st
 	if len(nodes) == 0 {
 		return nil, errors.New("该组没有节点")
 	}
-	return a.testNodes(nodes, mode)
+	ctx, cleanup := a.registerGroupTestCancel(groupID)
+	defer cleanup()
+	return a.testNodesWithContext(ctx, nodes, mode)
 }
 
 func (a *App) TestNodes(ids []string) (result map[string]interface{}, err error) {
@@ -2253,33 +2314,51 @@ func (a *App) TestNodesWithMode(ids []string, mode string) (result map[string]in
 }
 
 func (a *App) testNodes(nodes []Node, mode string) (map[string]interface{}, error) {
+	return a.testNodesWithContext(context.Background(), nodes, mode)
+}
+
+func (a *App) testNodesWithContext(ctx context.Context, nodes []Node, mode string) (map[string]interface{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if normalizeNodeDelayMode(mode) == "real" {
-		return a.testNodesRealDelay(nodes)
+		return a.testNodesRealDelayWithContext(ctx, nodes)
 	}
 	workerCount := batchNodeTestConcurrency(len(nodes))
-	results := a.testNodeListBatch(nodes, mode, workerCount)
+	results := a.testNodeListBatchWithContext(ctx, nodes, mode, workerCount)
 	failedNodes := failedNodeListTests(nodes, results)
-	// 仅当全部节点均失败时（极可能为本机网络瞬断或刚切换物理网卡），才执行一次快速重试；
-	// 若已有节点测试成功，表明网络正常，失败节点为真实失活节点，不再进行二次重试以极大提高批量测速效率。
-	if len(failedNodes) > 0 && len(failedNodes) == len(nodes) && workerCount > 1 {
+	// 仅当未手动取消且全部节点均失败时（极可能为本机网络瞬断或刚切换物理网卡），才执行一次快速重试。
+	if ctx.Err() == nil && len(failedNodes) > 0 && len(failedNodes) == len(nodes) && workerCount > 1 {
 		retryConcurrency := workerCount / 2
 		if retryConcurrency < 1 {
 			retryConcurrency = 1
 		}
 		a.logger.Info("批量%s全部失败，怀疑网络瞬断，重试 %d 个节点...", nodeDelayModeLabel(mode), len(failedNodes))
 		time.Sleep(120 * time.Millisecond)
-		for id, result := range a.testNodeListBatch(failedNodes, mode, retryConcurrency) {
+		for id, result := range a.testNodeListBatchWithContext(ctx, failedNodes, mode, retryConcurrency) {
 			results[id] = result
 		}
 	}
 
+	stopped := ctx.Err() != nil
 	now := time.Now().Format("15:04:05")
-	updates := make(map[string]NodeDelayUpdate, len(nodes))
+	updates := make(map[string]NodeDelayUpdate, len(results))
 	tested := 0
 	failed := 0
 	for _, node := range nodes {
 		item, ok := results[node.ID]
-		if !ok || item.err != nil {
+		if !ok {
+			if stopped {
+				continue
+			}
+			updates[node.ID] = NodeDelayUpdate{DelayMS: -1, LastTest: now}
+			failed++
+			continue
+		}
+		if item.err != nil {
+			if stopped && errors.Is(item.err, context.Canceled) {
+				continue
+			}
 			updates[node.ID] = NodeDelayUpdate{DelayMS: -1, LastTest: now}
 			failed++
 			continue
@@ -2287,12 +2366,18 @@ func (a *App) testNodes(nodes []Node, mode string) (map[string]interface{}, erro
 		updates[node.ID] = NodeDelayUpdate{DelayMS: item.metric.DelayMS, LastTest: now}
 		tested++
 	}
-	if err := a.store.UpdateNodeDelays(updates); err != nil {
-		return nil, err
+	if len(updates) > 0 {
+		if err := a.store.UpdateNodeDelays(updates); err != nil {
+			return nil, err
+		}
 	}
-	a.logger.Info("批量%s完成：成功 %d 个，失败 %d 个", nodeDelayModeLabel(mode), tested, failed)
+	if stopped {
+		a.logger.Info("批量%s已停止：已完成成功 %d 个，失败 %d 个", nodeDelayModeLabel(mode), tested, failed)
+	} else {
+		a.logger.Info("批量%s完成：成功 %d 个，失败 %d 个", nodeDelayModeLabel(mode), tested, failed)
+	}
 	a.emitState()
-	return map[string]interface{}{"tested": tested, "failed": failed}, nil
+	return map[string]interface{}{"tested": tested, "failed": failed, "stopped": stopped}, nil
 }
 
 type nodeListTestResult struct {
@@ -2301,6 +2386,10 @@ type nodeListTestResult struct {
 }
 
 func (a *App) testNodeListBatch(nodes []Node, mode string, concurrency int) map[string]nodeListTestResult {
+	return a.testNodeListBatchWithContext(context.Background(), nodes, mode, concurrency)
+}
+
+func (a *App) testNodeListBatchWithContext(ctx context.Context, nodes []Node, mode string, concurrency int) map[string]nodeListTestResult {
 	results := make(map[string]nodeListTestResult, len(nodes))
 	if len(nodes) == 0 {
 		return results
@@ -2316,7 +2405,13 @@ func (a *App) testNodeListBatch(nodes []Node, mode string, concurrency int) map[
 		go func() {
 			defer wg.Done()
 			for node := range jobs {
+				if ctx != nil && ctx.Err() != nil {
+					continue
+				}
 				metric, err := a.testNodeListDelay(node, mode)
+				if ctx != nil && ctx.Err() != nil && err != nil {
+					continue
+				}
 				mu.Lock()
 				results[node.ID] = nodeListTestResult{metric: metric, err: err}
 				mu.Unlock()
@@ -2324,6 +2419,9 @@ func (a *App) testNodeListBatch(nodes []Node, mode string, concurrency int) map[
 		}()
 	}
 	for _, node := range nodes {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		jobs <- node
 	}
 	close(jobs)
@@ -2343,14 +2441,47 @@ func failedNodeListTests(nodes []Node, results map[string]nodeListTestResult) []
 }
 
 func (a *App) testNodesRealDelay(nodes []Node) (map[string]interface{}, error) {
-	results := a.manager.TestNodesDelay(nodes, SpeedTestOptions{DirectOnly: true, FastDelay: true})
+	return a.testNodesRealDelayWithContext(context.Background(), nodes)
+}
+
+func (a *App) testNodesRealDelayWithContext(ctx context.Context, nodes []Node) (map[string]interface{}, error) {
+	chunkSize := batchNodeTestConcurrency(len(nodes))
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+	results := make(map[string]nodeDelayTestResult, len(nodes))
+	for start := 0; start < len(nodes); start += chunkSize {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		end := start + chunkSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		batch := a.manager.TestNodesDelay(nodes[start:end], SpeedTestOptions{DirectOnly: true, FastDelay: true})
+		for id, item := range batch {
+			results[id] = item
+		}
+	}
+	stopped := ctx != nil && ctx.Err() != nil
 	now := time.Now().Format("15:04:05")
-	updates := make(map[string]NodeDelayUpdate, len(nodes))
+	updates := make(map[string]NodeDelayUpdate, len(results))
 	tested := 0
 	failed := 0
 	for _, node := range nodes {
 		item, ok := results[node.ID]
-		if !ok || item.err != nil {
+		if !ok {
+			if stopped {
+				continue
+			}
+			updates[node.ID] = NodeDelayUpdate{DelayMS: -1, LastTest: now}
+			failed++
+			continue
+		}
+		if item.err != nil {
+			if stopped && errors.Is(item.err, context.Canceled) {
+				continue
+			}
 			updates[node.ID] = NodeDelayUpdate{DelayMS: -1, LastTest: now}
 			failed++
 			continue
@@ -2358,12 +2489,18 @@ func (a *App) testNodesRealDelay(nodes []Node) (map[string]interface{}, error) {
 		updates[node.ID] = NodeDelayUpdate{DelayMS: item.result.DelayMS, LastTest: now}
 		tested++
 	}
-	if err := a.store.UpdateNodeDelays(updates); err != nil {
-		return nil, err
+	if len(updates) > 0 {
+		if err := a.store.UpdateNodeDelays(updates); err != nil {
+			return nil, err
+		}
 	}
-	a.logger.Info("批量真连接延迟完成：成功 %d 个，失败 %d 个", tested, failed)
+	if stopped {
+		a.logger.Info("批量真连接延迟已停止：已完成成功 %d 个，失败 %d 个", tested, failed)
+	} else {
+		a.logger.Info("批量真连接延迟完成：成功 %d 个，失败 %d 个", tested, failed)
+	}
 	a.emitState()
-	return map[string]interface{}{"tested": tested, "failed": failed}, nil
+	return map[string]interface{}{"tested": tested, "failed": failed, "stopped": stopped}, nil
 }
 
 func (a *App) testNodeListDelay(node Node, mode string) (SpeedResult, error) {

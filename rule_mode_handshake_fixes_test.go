@@ -223,3 +223,51 @@ func TestIPv6CapableNodePreservesIPv6ProbeDomains(t *testing.T) {
 		}
 	}
 }
+
+func TestStopGroupNodeTestAndMergedDiagnoseTool(t *testing.T) {
+	logger := NewLogger(filepath.Join(t.TempDir(), "app.log"))
+	t.Cleanup(func() { logger.Close() })
+
+	app := &App{
+		logger: logger,
+		store: &Store{
+			state: PersistState{
+				Settings: Settings{MixedPort: 20808},
+			},
+		},
+	}
+
+	ctx, cleanup := app.registerGroupTestCancel("g-demo")
+	defer cleanup()
+	if ctx.Err() != nil {
+		t.Fatal("group test context should start active")
+	}
+	if !app.StopGroupNodeTest("g-demo") {
+		t.Fatal("expected StopGroupNodeTest('g-demo') to report true")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("expected group test context to be canceled after StopGroupNodeTest")
+	}
+	if app.StopGroupNodeTest("g-demo") {
+		t.Fatal("expected second StopGroupNodeTest('g-demo') to report false")
+	}
+
+	diag, err := app.RunNetworkTool("diagnose_proxy_env")
+	if err != nil {
+		t.Fatalf("RunNetworkTool(diagnose_proxy_env) failed: %v", err)
+	}
+	for _, section := range []string{"【1. 本地代理端口监听】", "【2. Windows 系统代理】", "【3. WinHTTP 系统服务代理】"} {
+		if !slices.ContainsFunc([]string{diag.Output}, func(s string) bool { return len(s) > 0 && containsSubstring(s, section) }) {
+			t.Fatalf("diagnose_proxy_env missing section %q in output:\n%s", section, diag.Output)
+		}
+	}
+}
+
+func containsSubstring(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

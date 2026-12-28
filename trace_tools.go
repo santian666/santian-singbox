@@ -50,12 +50,16 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 		return a.runNetworkToolCommand("检查 WinHTTP 代理", "netsh winhttp show proxy", "未读取到 WinHTTP 代理配置。"), nil
 	case "check_local_proxy_port":
 		return a.checkLocalProxyPort(), nil
+	case "diagnose_proxy_env":
+		return a.diagnoseProxyEnv(), nil
 	case "flush_dns":
 		return a.flushDnsTool(), nil
 	case "clear_proxy":
 		return a.clearProxySettings(false), nil
 	case "repair_proxy_residual":
 		return a.clearProxySettings(true), nil
+	case "clean_all_proxy_residual":
+		return a.cleanAllProxyResidual(), nil
 	case "renew_dhcp":
 		return a.runNetworkToolCommand("刷新 DHCP 租约", "ipconfig /renew", "DHCP 续租命令已完成。"), nil
 	case "sync_time":
@@ -78,6 +82,8 @@ func (a *App) RunNetworkTool(tool string) (result NetworkToolResult, err error) 
 		return a.runStackResetTool("Winsock/LSP 修复", []string{"winsock", "reset"}, "Winsock/LSP 已修复，部分系统需要重启后完全生效。", false), nil
 	case "reset_tcpip":
 		return a.runStackResetTool("TCP/IP 协议栈重置", []string{"int", "ip", "reset"}, "TCP/IP 协议栈已重置，部分系统需要重启后完全生效。", true), nil
+	case "repair_network_stack":
+		return a.repairNetworkStack(), nil
 	case "cleanup_tun_residual":
 		result = NetworkToolResult{Name: "清理 TUN 残留", Command: "清理并复查 SanTian 虚拟网卡", Success: true}
 		if !a.lockProxyOperation(2 * time.Second) {
@@ -894,6 +900,74 @@ func (a *App) runStackResetTool(name string, netshArgs []string, successText str
 		}
 	}
 	return result
+}
+
+func (a *App) diagnoseProxyEnv() NetworkToolResult {
+	portRes := a.checkLocalProxyPort()
+	sysRes := a.checkSystemProxy()
+	winhttpOut, winhttpErr := runCommandOutput("cmd", "/d", "/c", "chcp 65001>nul & netsh winhttp show proxy")
+	winhttpText := strings.TrimSpace(stripANSI(winhttpOut))
+	if winhttpText == "" {
+		winhttpText = "未读取到 WinHTTP 代理配置。"
+	}
+	var b strings.Builder
+	b.WriteString("【1. 本地代理端口监听】\n")
+	b.WriteString(strings.TrimSpace(portRes.Output))
+	b.WriteString("\n\n【2. Windows 系统代理】\n")
+	b.WriteString(strings.TrimSpace(sysRes.Output))
+	b.WriteString("\n\n【3. WinHTTP 系统服务代理】\n")
+	b.WriteString(winhttpText)
+	ok := portRes.Success && sysRes.Success && winhttpErr == nil
+	res := NetworkToolResult{
+		Name:    "代理与端口环境自检",
+		Command: "本地端口监听 + 注册表系统代理 + WinHTTP 代理综合诊断",
+		Output:  b.String(),
+		Success: ok,
+	}
+	if !ok {
+		res.ExitCode = 1
+	}
+	if a.logger != nil {
+		a.logger.Info("网络工具完成：%s", res.Name)
+	}
+	return res
+}
+
+func (a *App) cleanAllProxyResidual() NetworkToolResult {
+	sysClean := a.clearProxySettings(true)
+	gitClean := a.clearTerminalGitProxy()
+	var b strings.Builder
+	b.WriteString("【系统代理 / WinHTTP / 环境变量 / DNS】\n")
+	b.WriteString(strings.TrimSpace(sysClean.Output))
+	b.WriteString("\n\n【终端与 Git 全局代理】\n")
+	b.WriteString(strings.TrimSpace(gitClean.Output))
+	ok := sysClean.Success && gitClean.Success
+	res := NetworkToolResult{
+		Name:    "全面清理代理残留",
+		Command: "关闭系统代理 + 重置 WinHTTP + 清除用户代理环境变量 + 清除 Git 全局代理",
+		Output:  b.String(),
+		Success: ok,
+	}
+	if !ok {
+		res.ExitCode = 1
+	}
+	return res
+}
+
+func (a *App) repairNetworkStack() NetworkToolResult {
+	ws := a.runStackResetTool("Winsock/LSP 修复", []string{"winsock", "reset"}, "Winsock/LSP 已修复。", false)
+	ip := a.runStackResetTool("TCP/IP 协议栈重置", []string{"int", "ip", "reset"}, "TCP/IP 协议栈已重置。", true)
+	ok := ws.Success && ip.Success
+	res := NetworkToolResult{
+		Name:    "Winsock 与协议栈修复",
+		Command: "netsh winsock reset & netsh int ip reset",
+		Output:  "【Winsock 套接字修复】\n" + strings.TrimSpace(ws.Output) + "\n\n【TCP/IP 协议栈重置】\n" + strings.TrimSpace(ip.Output),
+		Success: ok,
+	}
+	if !ok {
+		res.ExitCode = 1
+	}
+	return res
 }
 
 func (a *App) runNetworkToolCommand(name string, command string, successText string) NetworkToolResult {

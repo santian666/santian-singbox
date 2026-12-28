@@ -100,6 +100,8 @@ export function State():Promise<main.RuntimeState>;
 
 export function Stop():Promise<void>;
 
+export function StopGroupNodeTest(arg1:string):Promise<boolean>;
+
 export function StopIperf3():Promise<void>;
 
 export function StopLocalSpeedtest():Promise<void>;

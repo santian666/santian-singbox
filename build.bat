@@ -57,6 +57,24 @@ set "OUT=dist\SanTian-Singbox"
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%"
 xcopy /e /i /y "build\bin\*" "%OUT%\" >nul
-python -c "import os, zipfile, sys; src, out1, out2 = sys.argv[1], sys.argv[2], sys.argv[3]; (os.remove(out1) if os.path.exists(out1) else None); (os.remove(out2) if os.path.exists(out2) else None); z1 = zipfile.ZipFile(out1, 'w', zipfile.ZIP_DEFLATED, 6); z2 = zipfile.ZipFile(out2, 'w', zipfile.ZIP_DEFLATED, 6); [(z1.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), src).replace('\\\\', '/')), z2.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), src).replace('\\\\', '/'))) for r, _, fs in os.walk(src) for f in fs]; z1.close(); z2.close()" "%OUT%" "dist\SanTian-Singbox.zip" "dist\SanTian-Singbox-windows-amd64.zip"
+python -c "import os, zipfile, sys; src, out1, out2 = sys.argv[1], sys.argv[2], sys.argv[3]; (os.remove(out1) if os.path.exists(out1) else None); (os.remove(out2) if os.path.exists(out2) else None); z1 = zipfile.ZipFile(out1, 'w', zipfile.ZIP_DEFLATED, 6); z2 = zipfile.ZipFile(out2, 'w', zipfile.ZIP_DEFLATED, 6); [(z1.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), src).replace('\\\\', '/')), z2.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), src).replace('\\\\', '/')), None) for r, _, fs in os.walk(src) for f in fs]; z1.close(); z2.close()" "%OUT%" "dist\SanTian-Singbox.zip" "dist\SanTian-Singbox-windows-amd64.zip"
+if errorlevel 1 exit /b 1
+
+set "MAKENSIS_EXE="
+where makensis >nul 2>nul
+if not errorlevel 1 set "MAKENSIS_EXE=makensis"
+if "%MAKENSIS_EXE%"=="" if exist "%ProgramFiles(x86)%\NSIS\makensis.exe" set "MAKENSIS_EXE=%ProgramFiles(x86)%\NSIS\makensis.exe"
+if "%MAKENSIS_EXE%"=="" if exist "%ProgramFiles%\NSIS\makensis.exe" set "MAKENSIS_EXE=%ProgramFiles%\NSIS\makensis.exe"
+if not "%MAKENSIS_EXE%"=="" (
+  "%MAKENSIS_EXE%" /INPUTCHARSET UTF8 /V2 /DAPP_VERSION=%VERSION% "scripts\setup.nsi"
+  if errorlevel 1 (
+    echo [ERROR] NSIS installer build failed!
+    exit /b 1
+  )
+  echo Installer created: dist\SanTian-Singbox-windows-amd64-setup.exe
+) else (
+  echo [WARN] makensis.exe not found, skipped setup.exe generation.
+)
+
 echo Build completed: %OUT%
 echo Archive created: dist\SanTian-Singbox.zip and dist\SanTian-Singbox-windows-amd64.zip
