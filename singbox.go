@@ -2711,7 +2711,9 @@ func (m *SingBoxManager) logSingboxLine(line string) {
 	if strings.Contains(lower, "missing default interface") {
 		m.notifyNetworkInterfaceLost()
 	}
-	if (strings.Contains(lower, "context canceled") || strings.Contains(lower, "operation was canceled")) && (!m.Running() || isOSShuttingDown()) {
+	if (strings.Contains(lower, "context canceled") ||
+		strings.Contains(lower, "operation was canceled") ||
+		strings.Contains(lower, "use of closed network connection")) && (!m.Running() || isOSShuttingDown()) {
 		m.logger.Info("内核：%s", text)
 		return
 	}
@@ -4375,10 +4377,10 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			"outbound":   "direct",
 		})
 	}
-	systemDirectSuffixes := []string{
+	systemDirectSuffixes := append([]string{
 		"localhost", "local", "lan", "internal", "home.arpa",
 		"msftconnecttest.com", "msftncsi.com", "time.windows.com",
-	}
+	}, windowsUpdateDirectSuffixes...)
 	rules = append(rules,
 		map[string]interface{}{"ip_is_private": true, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 		map[string]interface{}{"domain_suffix": systemDirectSuffixes, "clash_mode": "rule", "action": "route", "outbound": "direct"},
@@ -4394,7 +4396,6 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			rules = append(rules, map[string]interface{}{"rule_set": "loyalsoldier-proxy", "clash_mode": "rule", "action": "route", "outbound": "proxy"})
 			rules = append(rules, map[string]interface{}{"rule_set": "loyalsoldier-direct", "clash_mode": "rule", "action": "route", "outbound": "direct"})
 			rules = append(rules, map[string]interface{}{"rule_set": "loyalsoldier-china", "clash_mode": "rule", "action": "route", "outbound": "direct"})
-			rules = append(rules, map[string]interface{}{"rule_set": "geoip-cn", "clash_mode": "rule", "action": "route", "outbound": "direct"})
 		}
 	}
 	rules = append(rules,
@@ -4406,6 +4407,11 @@ func buildRouteRulesForSelected(settings Settings, nodes []Node, selected Node, 
 			"weixin", "wechat", "douyin", "toutiao", "zhihu", "netease",
 		}, "clash_mode": "rule", "action": "route", "outbound": "direct"},
 	)
+	if includeRemoteRuleSets {
+		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
+			rules = append(rules, map[string]interface{}{"rule_set": "geoip-cn", "clash_mode": "rule", "action": "route", "outbound": "direct"})
+		}
+	}
 	if settings.FakeDNS || settings.Tun {
 		rules = sanitizeRulesForFakeDNS(rules)
 	}
@@ -5172,7 +5178,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		ntpGlobalRule["timeout"] = "2500ms"
 	}
 	dnsRules = append(dnsRules, ntpGlobalRule)
-	addPublicDirectDNS("domain_suffix", []string{"msftconnecttest.com", "msftncsi.com"})
+	addPublicDirectDNS("domain_suffix", append([]string{"msftconnecttest.com", "msftncsi.com"}, windowsUpdateDirectSuffixes...))
 	if includeRemoteRuleSets {
 		if _, ok := rulePresetDefs[settings.RuleSource]; ok {
 			if settings.FakeDNS {
@@ -5225,6 +5231,15 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 }
 
 var ntpDirectDomainSuffixes = []string{"time.windows.com", "time.apple.com", "ntp.aliyun.com", "ntp.tencent.com", "pool.ntp.org"}
+
+// 仅保留纯 Windows 系统底层后台更新与根证书静态补丁域名直连，不触碰 Apple ID / 商店区域接口 / 办公与海外业务流量。
+var windowsUpdateDirectSuffixes = []string{
+	"ctldl.windowsupdate.com",
+	"download.windowsupdate.com",
+	"do.dsp.mp.microsoft.com",
+	"delivery.mp.microsoft.com",
+	"dl.ws.microsoft.com",
+}
 
 var intranetDomainSuffixes = []string{"localhost", "local", "lan", "internal", "home.arpa", "corp", "intra", "intranet"}
 
