@@ -414,7 +414,7 @@ func (m *SingBoxManager) runningDNSPlan() autoDNSPlan {
 
 func pinnedDNSPlan(server, backup string) autoDNSPlan {
 	return autoDNSPlan{
-		Direct:       dnsProbeCandidate{Type: "udp", Server: server},
+		Direct:       dnsProbeCandidate{Type: directDNSTypeForRuntime(server), Server: server},
 		Remote:       remoteDNSCandidates[0],
 		DirectSource: "pinned",
 		BackupServer: backup,
@@ -2737,6 +2737,9 @@ func isSingboxErrorLog(text string) bool {
 	if isSingboxMissingFakeIPLog(text) {
 		return false
 	}
+	if isSingboxIntermediateDNSEvaluateLog(text) {
+		return false
+	}
 	upper := strings.ToUpper(text)
 	return strings.Contains(upper, " ERROR ") || strings.Contains(upper, " FATAL") || strings.HasPrefix(upper, "ERROR ") || strings.HasPrefix(upper, "FATAL")
 }
@@ -2744,6 +2747,29 @@ func isSingboxErrorLog(text string) bool {
 func isSingboxMissingFakeIPLog(text string) bool {
 	lower := strings.ToLower(text)
 	return strings.Contains(lower, "missing fakeip record")
+}
+
+// isSingboxIntermediateDNSEvaluateLog 过滤主直连 DNS evaluate 第一跳（750ms）超时但已被备用 DNS 接管的中间过程日志，
+// 避免备用 DNS 正常兜底成功时仍在界面刷出假故障红字；主备同时失败（总耗时 >= 1.2s 或 router: process DNS packet）仍保留为 ERROR。
+func isSingboxIntermediateDNSEvaluateLog(text string) bool {
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, "dns: exchange failed for ") || !strings.Contains(lower, "context deadline exceeded") {
+		return false
+	}
+	openBracket := strings.IndexByte(text, '[')
+	closeBracket := strings.IndexByte(text, ']')
+	if openBracket < 0 || closeBracket <= openBracket {
+		return false
+	}
+	fields := strings.Fields(text[openBracket+1 : closeBracket])
+	if len(fields) < 2 {
+		return false
+	}
+	dur, err := time.ParseDuration(fields[len(fields)-1])
+	if err != nil {
+		return false
+	}
+	return dur > 0 && dur < 1150*time.Millisecond
 }
 
 func isSingboxLocalClientCloseLog(text string) bool {
@@ -4867,8 +4893,9 @@ func validateProxyMapSettings(settings Settings, nodeCount int) error {
 }
 
 func defaultAutoDNSPlan() autoDNSPlan {
+	primary := directDNSFallbackCandidates[0]
 	return autoDNSPlan{
-		Direct:       dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]},
+		Direct:       dnsProbeCandidate{Type: directDNSTypeForRuntime(primary), Server: primary},
 		BackupServer: directDNSFallbackCandidates[1],
 		Remote:       remoteDNSCandidates[0],
 		DirectSource: "default",
@@ -4877,7 +4904,8 @@ func defaultAutoDNSPlan() autoDNSPlan {
 
 func normalizeAutoDNSPlan(plan autoDNSPlan) autoDNSPlan {
 	if plan.Direct.Type == "" || plan.Direct.Server == "" {
-		plan.Direct = dnsProbeCandidate{Type: "udp", Server: directDNSFallbackCandidates[0]}
+		primary := directDNSFallbackCandidates[0]
+		plan.Direct = dnsProbeCandidate{Type: directDNSTypeForRuntime(primary), Server: primary}
 		if plan.DirectSource == "" {
 			plan.DirectSource = "default"
 		}
@@ -4923,7 +4951,7 @@ func (plan autoDNSPlan) dialResolverForSelected(selected Node) map[string]interf
 }
 
 func (plan autoDNSPlan) requestBackup(settings Settings) string {
-	if !effectiveTun(settings) || plan.legacyDNS || plan.Direct.Type != "udp" || plan.BackupServer == plan.Direct.Server {
+	if !effectiveTun(settings) || plan.legacyDNS || (plan.Direct.Type != "udp" && plan.Direct.Type != "https") || plan.BackupServer == plan.Direct.Server {
 		return ""
 	}
 	return plan.BackupServer
@@ -5173,7 +5201,11 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 	// 只给明确命中公网直连规则的 TUN 查询增加备用解析；自定义直连、内网和节点引导域名不外发。
 	fallback := dnsPlan.requestBackup(settings)
 	if fallback != "" {
-		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": "udp", "server": fallback})
+		backupType := directDNSTypeForRuntime(fallback)
+		if dnsPlan.Direct.Type == "udp" && isDomesticPublicDoHIP(dnsPlan.Direct.Server) {
+			backupType = "udp"
+		}
+		servers = append(servers, map[string]interface{}{"tag": "direct-backup", "type": backupType, "server": fallback})
 	}
 	addPublicDirectDNS := func(key string, value interface{}) {
 		rule := map[string]interface{}{key: value, "clash_mode": "rule", "action": "route", "server": "direct-dns"}
@@ -5183,7 +5215,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 		if fallback != "" {
 			primary := maps.Clone(rule)
 			primary["inbound"], primary["query_type"] = []string{"tun-in"}, []string{"A", "AAAA"}
-			primary["action"], primary["timeout"] = "evaluate", "1000ms"
+			primary["action"], primary["timeout"] = "evaluate", "750ms"
 			// 只有主 DNS 给出正常 NOERROR 响应时才结束评估；超时、SERVFAIL 或被运营商透明缓存劫持的错误 NXDOMAIN 继续由备用 DNS 兜底核验。
 			dnsRules = append(dnsRules, primary, map[string]interface{}{
 				"inbound":        []string{"tun-in"},
@@ -5193,7 +5225,7 @@ func buildDNSConfigForSelected(settings Settings, final string, dnsPlan autoDNSP
 				"action":         "respond",
 			})
 			backup := maps.Clone(primary)
-			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "1200ms"
+			backup["action"], backup["server"], backup["timeout"] = "route", "direct-backup", "950ms"
 			dnsRules = append(dnsRules, backup)
 		}
 		dnsRules = append(dnsRules, rule)

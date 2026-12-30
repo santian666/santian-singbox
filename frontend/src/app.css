@@ -2432,13 +2432,8 @@ textarea {
 }
 
 .mtr-form #mtrProtocol {
-  width: 152px;
-  flex: 0 0 152px;
-}
-
-.mtr-form #mtrNetworkMode {
-  width: 112px;
-  flex: 0 0 112px;
+  width: 176px;
+  flex: 0 0 176px;
 }
 
 .mtr-form #startMTR,

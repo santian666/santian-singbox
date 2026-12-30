@@ -36,7 +36,7 @@ func TestEventDrivenDirectDNSAndTrafficAwareHealthPatrol(t *testing.T) {
 			switch server {
 			case "223.5.5.5":
 				return 12 * time.Millisecond, true
-			case "119.29.29.29":
+			case "1.12.12.12":
 				return 18 * time.Millisecond, true
 			default:
 				return 0, false
@@ -58,8 +58,8 @@ func TestEventDrivenDirectDNSAndTrafficAwareHealthPatrol(t *testing.T) {
 		}
 		// Move from enterprise LAN (10.0.0.1) to home LAN (192.168.1.x): must promote 223.5.5.5 (not blacklist runningDNSBackup!)
 		currentFP = networkFingerprint{IfIndex: 11, LocalIP: "192.168.1.8", DNS: "192.168.1.1"}
-		if !checker.CheckHealth() || restarts.Load() != 1 || switchedTo != "223.5.5.5" || switchedBackup != "119.29.29.29" {
-			t.Fatalf("expected switch to 223.5.5.5 / 119.29.29.29, got restarts=%d server=%q backup=%q", restarts.Load(), switchedTo, switchedBackup)
+		if !checker.CheckHealth() || restarts.Load() != 1 || switchedTo != "223.5.5.5" || switchedBackup != "1.12.12.12" {
+			t.Fatalf("expected switch to 223.5.5.5 / 1.12.12.12, got restarts=%d server=%q backup=%q", restarts.Load(), switchedTo, switchedBackup)
 		}
 	})
 

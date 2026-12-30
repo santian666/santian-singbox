@@ -25,16 +25,16 @@ func TestFilterDirectDNSServers(t *testing.T) {
 
 // 2. chooseDirectDNS 探测与优先级选择逻辑测试
 func TestChooseDirectDNS(t *testing.T) {
-	if !reflect.DeepEqual(directDNSFallbackCandidates, []string{"223.5.5.5", "119.29.29.29"}) {
-		t.Fatalf("候选池必须收敛为纯国内权威公共 DNS，实际: %v", directDNSFallbackCandidates)
+	if !reflect.DeepEqual(directDNSFallbackCandidates, []string{"223.5.5.5", "1.12.12.12"}) {
+		t.Fatalf("候选池必须收敛为纯国内权威公共 DoH/UDP DNS，实际: %v", directDNSFallbackCandidates)
 	}
-	fallbacks := []string{"223.5.5.5", "119.29.29.29"}
+	fallbacks := []string{"223.5.5.5", "1.12.12.12"}
 
 	// 2.1 家庭宽带：公共 DNS 与光猫均可达（即使光猫缓存延迟更低）→ 优先国内公共 DNS 为主备，光猫留给 intranet-dns
 	latencies1 := map[string]time.Duration{
-		"192.168.1.1":  8 * time.Millisecond,  // primary 光猫
-		"223.5.5.5":    25 * time.Millisecond, // 国内公共 1
-		"119.29.29.29": 32 * time.Millisecond, // 国内公共 2
+		"192.168.1.1": 8 * time.Millisecond,  // primary 光猫
+		"223.5.5.5":   25 * time.Millisecond, // 国内公共 1 (阿里 DoH)
+		"1.12.12.12":  32 * time.Millisecond, // 国内公共 2 (腾讯 DoH)
 	}
 	probe1 := func(server string) (time.Duration, bool) {
 		if lat, ok := latencies1[server]; ok {
@@ -43,7 +43,7 @@ func TestChooseDirectDNS(t *testing.T) {
 		return 0, false
 	}
 	srv, src, backup := chooseDirectDNS([]string{"192.168.1.1"}, []string{"10.0.0.1"}, fallbacks, probe1, 500*time.Millisecond)
-	if srv != "223.5.5.5" || src != "public" || backup != "119.29.29.29" {
+	if srv != "223.5.5.5" || src != "public" || backup != "1.12.12.12" {
 		t.Fatalf("公网直连应优先选国内公共主备，实际: %s, %s, %s", srv, src, backup)
 	}
 
@@ -221,7 +221,7 @@ func TestDirectDNSStartupPlan(t *testing.T) {
 	}
 	// 两轮探测瞬时全超时：绝不报错阻断 TUN 启动，自动降级至默认国内公共主备 + 物理私网 intranet-dns
 	fallback, err := m.startupDNSPlan(state)
-	if err != nil || calls != 4 || fallback.Direct.Server != "223.5.5.5" || fallback.BackupServer != "119.29.29.29" || fallback.IntranetServer != "192.168.1.1" {
+	if err != nil || calls != 4 || fallback.Direct.Server != "223.5.5.5" || fallback.BackupServer != "1.12.12.12" || fallback.IntranetServer != "192.168.1.1" {
 		t.Fatalf("两轮探测超时后应无阻断启用默认主备与私网通道，实际：%+v，err=%v", fallback, err)
 	}
 	// 已有上次成功运行的解析计划时，重启遇瞬时超时应保留原有主备

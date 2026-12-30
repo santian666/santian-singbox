@@ -1172,21 +1172,10 @@ func (a *App) startMTR(options MTRStartOptions) (result MTRStartResult, err erro
 	if err := validateMTRTarget(target); err != nil {
 		return MTRStartResult{}, err
 	}
-	path := a.toolPath("nexttrace")
-	if _, err := os.Stat(path); err != nil {
-		return MTRStartResult{}, fmt.Errorf("未找到 NextTrace：%s", path)
-	}
-	a.emitMTROutput("NextTrace 路径：" + path)
-	networkMode := normalizeMTRNetworkMode(options.NetworkMode)
-	env, networkText, err := a.mtrNetworkEnv(networkMode)
-	if err != nil {
-		return MTRStartResult{}, err
-	}
-	a.emitMTROutput(networkText)
-	var args []string
 	proto := strings.ToLower(strings.TrimSpace(options.Protocol))
+	port := 0
 	if strings.HasPrefix(proto, "tcp") {
-		port := options.Port
+		port = options.Port
 		if port <= 0 {
 			if proto == "tcp_80" {
 				port = 80
@@ -1197,12 +1186,10 @@ func (a *App) startMTR(options MTRStartOptions) (result MTRStartResult, err erro
 		if port > 65535 {
 			return MTRStartResult{}, errors.New("MTR 端口超出有效范围 (1-65535)")
 		}
-		a.emitMTROutput(fmt.Sprintf("探测协议：TCP SYN (目标端口 %d)", port))
-		args = []string{"-4", "--tcp", "-p", strconv.Itoa(port), "--mtr", "--raw", "--no-color", "--queries", "1", "--ttl-time", "800", "--timeout", "1200", "--", target}
 	} else {
-		a.emitMTROutput("探测协议：ICMP Socket")
-		args = []string{"-4", "--icmp-mode", "1", "--mtr", "--raw", "--no-color", "--queries", "1", "--ttl-time", "800", "--timeout", "1200", "--", target}
+		proto = "icmp"
 	}
+
 	a.mtrMu.Lock()
 	if a.mtrCancel != nil {
 		a.mtrMu.Unlock()
@@ -1212,24 +1199,17 @@ func (a *App) startMTR(options MTRStartOptions) (result MTRStartResult, err erro
 	a.mtrCancel = cancel
 	a.mtrMu.Unlock()
 
-	command := "nexttrace " + strings.Join(args, " ")
-	a.emitMTROutput("开始执行：" + command)
+	command := fmt.Sprintf("本机物理直连 MTR (%s) -> %s", strings.ToUpper(proto), target)
+	if port > 0 {
+		command = fmt.Sprintf("本机物理直连 MTR (TCP:%d) -> %s", port, target)
+	}
 	if a.logger != nil {
-		a.logger.Info("MTR：%s，网络=%s", target, networkMode)
+		a.logger.Info("MTR（本机物理直连）：%s，协议=%s", target, proto)
 	}
 	safeGo(a.logger, "运行 MTR", func() {
-		a.runMTR(ctx, path, args, env)
+		a.runPhysicalMTRSession(ctx, target, proto, port)
 	})
 	return MTRStartResult{Command: command}, nil
-}
-
-func normalizeMTRNetworkMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "proxy", "current", "tun":
-		return "proxy"
-	default:
-		return "local"
-	}
 }
 
 func (a *App) isFullTunRunning() bool {
@@ -1242,33 +1222,6 @@ func (a *App) isFullTunRunning() bool {
 	}
 	config, err := a.manager.readRuntimeConfig()
 	return err == nil && hasTunInbound(config)
-}
-
-func (a *App) mtrNetworkEnv(mode string) ([]string, string, error) {
-	if mode != "proxy" {
-		if a.isFullTunRunning() {
-			return nil, "", errors.New("当前已开启全局 TUN 虚拟网卡接管，本机直连 MTR 会被虚拟网卡捕获；请切换为「当前代理节点」追踪，或先暂停 TUN 后再执行本地直连 MTR")
-		}
-		return directNetworkEnv(os.Environ()), "追踪模式：本地直连，已清理代理环境变量", nil
-	}
-	if a == nil || a.store == nil {
-		return nil, "", errors.New("无法读取代理状态，不能使用当前代理节点追踪")
-	}
-	settings := a.store.Snapshot().Settings
-	if effectiveTun(settings) {
-		if a.manager == nil || !a.manager.Running() {
-			return nil, "", errors.New("当前代理节点追踪需要 TUN 正在运行，请先开启 TUN")
-		}
-		config, err := a.manager.readRuntimeConfig()
-		if err != nil || !hasTunInbound(config) {
-			return nil, "", errors.New("当前代理节点追踪需要 TUN 已真实接管网络，请重新开启 TUN 后再试")
-		}
-		return directNetworkEnv(os.Environ()), "追踪模式：当前代理节点，检测到 TUN 正在运行，将使用当前 TUN 出口", nil
-	}
-	if settings.SystemProxy {
-		return nil, "", errors.New("系统代理只能代理网页/应用的 HTTP 或 SOCKS 流量，不能接管 ICMP MTR；请切换到 TUN 模式后再使用当前代理节点 MTR")
-	}
-	return nil, "", errors.New("当前未开启可用于 MTR 的代理入口；请开启 TUN 后再使用当前代理节点 MTR")
 }
 
 func (a *App) StopMTR() (err error) {

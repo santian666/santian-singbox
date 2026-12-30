@@ -1879,19 +1879,15 @@ var ia = ln((an, sn) => {
       <div id="mtrTesterTab" class="tester-tab-page hidden">
         <section class="panel mtr-panel">
           <div class="panel-head">
-            <h2>MTR</h2>
-            <span id="mtrStatus" class="muted">NextTrace 检测中</span>
+            <h2>MTR 本机路由追踪</h2>
+            <span id="mtrStatus" class="muted">本机物理网卡直连追踪（自动绕过代理与 TUN）</span>
           </div>
           <div class="mtr-form">
-            <input id="mtrTarget" class="search-input" placeholder="输入域名或 IP，如 1.1.1.1" />
-            <select id="mtrProtocol" class="filter-select">
-              <option value="icmp" selected>ICMP (Ping追踪)</option>
-              <option value="tcp_443">TCP 443 (HTTPS)</option>
-              <option value="tcp_80">TCP 80 (HTTP)</option>
-            </select>
-            <select id="mtrNetworkMode" class="filter-select">
-              <option value="local" selected>本地测试</option>
-              <option value="proxy">代理测试</option>
+            <input id="mtrTarget" class="search-input" aria-label="MTR 目标域名或 IP" placeholder="输入目标 IP 或域名，如 209.248.57.144" />
+            <select id="mtrProtocol" class="filter-select" aria-label="MTR 探测协议">
+              <option value="icmp" selected>ICMP (逐跳路由)</option>
+              <option value="tcp_443">TCP 443 (含终点探测)</option>
+              <option value="tcp_80">TCP 80 (含终点探测)</option>
             </select>
             <button id="startMTR" class="primary" type="button">开始</button>
             <button id="stopMTR" class="ghost danger-action" type="button">停止</button>
@@ -1899,7 +1895,7 @@ var ia = ln((an, sn) => {
         </section>
         <section class="panel mtr-output-panel">
           <div class="panel-head">
-            <h2>MTR 输出</h2>
+            <h2>本机到目标 IP 逐跳路由详情</h2>
             <button id="clearMTROutput" class="ghost small" type="button">清空</button>
           </div>
           <pre id="mtrOutput" class="mtr-output">暂无输出</pre>
@@ -3668,7 +3664,10 @@ var ia = ln((an, sn) => {
   function We() {
     const e = s.toolStatus.nexttrace || {},
       t = s.toolStatus.iperf3 || {};
-    (c("mtrStatus") && (c("mtrStatus").textContent = He(e, "NextTrace")),
+    (c("mtrStatus") &&
+      (c("mtrStatus").textContent = e.ready && e.version
+        ? `本机物理网卡直连追踪 · 归属地库 ${e.version}`
+        : "本机物理网卡直连追踪（自动绕过代理与 TUN）"),
       c("iperfStatus") && (c("iperfStatus").textContent = He(t, "iperf3")));
   }
   function He(e, t) {
@@ -3687,14 +3686,15 @@ var ia = ln((an, sn) => {
         : "暂无输出"),
       (e.scrollTop = e.scrollHeight));
   }
-  function ot() {
+  function ot(preserveScroll = !1) {
     const e = c("mtrOutput");
-    !e ||
-      ((e.textContent = s.mtrOutput.length
-        ? s.mtrOutput.join(`
+    if (!e) return;
+    const prevTop = e.scrollTop;
+    e.textContent = s.mtrOutput.length
+      ? s.mtrOutput.join(`
 `)
-        : "暂无输出"),
-      (e.scrollTop = e.scrollHeight));
+      : "暂无输出";
+    e.scrollTop = preserveScroll ? prevTop : e.scrollHeight;
   }
   function Be(e) {
     const t = c("connections");
@@ -4075,7 +4075,7 @@ var ia = ln((an, sn) => {
       c("startMTR") && (c("startMTR").disabled = e || s.mtrRunning),
       c("stopMTR") && (c("stopMTR").disabled = !s.mtrRunning),
       c("mtrTarget") && (c("mtrTarget").disabled = e || s.mtrRunning),
-      c("mtrNetworkMode") && (c("mtrNetworkMode").disabled = e || s.mtrRunning),
+      c("mtrProtocol") && (c("mtrProtocol").disabled = e || s.mtrRunning),
       c("batchNetworkMode") && (c("batchNetworkMode").disabled = e || s.batchTesting),
       Y(startIperfUpload, s.iperfRunning, "\u8FD0\u884C\u4E2D", "\u5F00\u59CB\u4E0A\u4F20"),
       Y(startIperfDownload, s.iperfRunning, "\u8FD0\u884C\u4E2D", "\u5F00\u59CB\u4E0B\u8F7D"),
@@ -6741,11 +6741,27 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
       st());
   }
   function Ht(e) {
-    const t = String(e || "").trimEnd();
-    !t ||
-      (s.mtrOutput.push(t),
+    const raw = String(e || "");
+    if (raw.startsWith("[MTR_TABLE]\n")) {
+      s.mtrOutput = [raw.slice(12).trimEnd()];
+      ot(!0);
+      return;
+    }
+    const t = raw.trimEnd();
+    if (!t) return;
+    if (t.includes("MTR 已结束")) {
+      ((s.mtrRunning = !1), te());
+      if (s.mtrOutput.length === 1 && s.mtrOutput[0].includes("路由节点 IP")) {
+        s.mtrOutput = [s.mtrOutput[0].replace("(探测中)", "(已停止)")];
+        ot(!0);
+        return;
+      }
+    }
+    if (t === "正在停止 MTR" && s.mtrOutput.length === 1 && s.mtrOutput[0].includes("路由节点 IP")) {
+      return;
+    }
+    (s.mtrOutput.push(t),
       s.mtrOutput.length > 600 && (s.mtrOutput = s.mtrOutput.slice(-600)),
-      t.includes("MTR 已结束") && ((s.mtrRunning = !1), te()),
       ot());
   }
   async function Qr() {
@@ -6805,13 +6821,12 @@ ${(t == null ? void 0 : t.address) || ""}:${(t == null ? void 0 : t.port) || ""}
     }
     ((s.mtrRunning = !0), (s.mtrOutput = []), ot(), ne(), te());
     try {
-      const n = c("mtrNetworkMode") ? c("mtrNetworkMode").value : "local",
-        pv = c("mtrProtocol") ? c("mtrProtocol").value : "icmp";
+      const pv = c("mtrProtocol") ? c("mtrProtocol").value : "icmp";
       let pr = "icmp",
         pt = 0;
       pv === "tcp_443" ? ((pr = "tcp"), (pt = 443)) : pv === "tcp_80" && ((pr = "tcp"), (pt = 80));
-      const t = await xn({ target: e, networkMode: n, protocol: pr, port: pt });
-      (Ht("命令：" + (t.command || "")), P(n === "proxy" ? "代理测试 MTR 已开始" : "本地测试 MTR 已开始"));
+      const t = await xn({ target: e, networkMode: "local", protocol: pr, port: pt });
+      (Ht("开始追踪：" + (t.command || e)), P("本机直连 MTR 路由追踪已开始"));
     } catch (t) {
       ((s.mtrRunning = !1), P(J(t)));
     } finally {

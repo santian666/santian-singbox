@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +25,96 @@ func nodeServerHost(node Node) string {
 	return strings.TrimSuffix(strings.Trim(host, "[]"), ".")
 }
 
+func isDomesticPublicDoHIP(server string) bool {
+	switch strings.TrimSpace(server) {
+	case "223.5.5.5", "223.6.6.6", "1.12.12.12", "120.53.53.53":
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	directDoHSupportMu sync.RWMutex
+	directDoHBlocked   = make(map[string]bool)
+)
+
+func setDirectDoHBlocked(server string, blocked bool) {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return
+	}
+	directDoHSupportMu.Lock()
+	if blocked {
+		directDoHBlocked[server] = true
+	} else {
+		delete(directDoHBlocked, server)
+	}
+	directDoHSupportMu.Unlock()
+}
+
+func directDNSTypeForRuntime(server string) string {
+	server = strings.TrimSpace(server)
+	if !isDomesticPublicDoHIP(server) {
+		return "udp"
+	}
+	directDoHSupportMu.RLock()
+	blocked := directDoHBlocked[server]
+	directDoHSupportMu.RUnlock()
+	if blocked {
+		return "udp"
+	}
+	return "https"
+}
+
+// RFC 8484 wireformat query for www.qq.com IN A (ID=0x0000 per RFC 8484 Section 4.1).
+var directDoHProbeQueryB64 = base64.RawURLEncoding.EncodeToString([]byte{
+	0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	3, 'w', 'w', 'w', 2, 'q', 'q', 3, 'c', 'o', 'm', 0,
+	0x00, 0x01, 0x00, 0x01,
+})
+
+func probeDirectPublicDoH(server string, timeout time.Duration) (time.Duration, bool) {
+	ip := net.ParseIP(strings.TrimSpace(server))
+	if ip == nil || !isDomesticPublicDoHIP(server) {
+		return 0, false
+	}
+	dialer := newDirectPhysicalDialerForTarget(ip, timeout)
+	tr := &http.Transport{
+		DialContext:       dialer.DialContext,
+		TLSClientConfig:   &tls.Config{ServerName: ip.String()},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: timeout}
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodGet, "https://"+ip.String()+"/dns-query?dns="+directDoHProbeQueryB64, nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	// Valid DNS wire response header is at least 12 bytes, RCODE (low 4 bits of byte 3) == 0 (NOERROR), ANCOUNT (bytes 6..7) > 0
+	if err != nil || resp.StatusCode != http.StatusOK || len(body) < 16 || (body[3]&0x0f) != 0 || (uint16(body[6])<<8|uint16(body[7])) == 0 {
+		return 0, false
+	}
+	return time.Since(start), true
+}
+
 func probeDirectUDPDNS(server string) (time.Duration, bool) {
+	if isDomesticPublicDoHIP(server) {
+		if lat, ok := probeDirectPublicDoH(server, 700*time.Millisecond); ok {
+			setDirectDoHBlocked(server, false)
+			return lat, true
+		}
+		// 若企业/校园防火墙拦截公网 443 DoH，则自动降级探测 UDP 53 并记录本次降级。
+		setDirectDoHBlocked(server, true)
+	}
 	// 与 TUN 直连检查使用相同的 A 记录目标，单站异常不能否决整台解析器。
 	start := time.Now()
 	for _, host := range []string{"www.qq.com", "www.jd.com"} {
@@ -66,7 +159,7 @@ func probeDNSAddress(server, host, network string, timeout time.Duration) (time.
 	return 0, false
 }
 
-var directDNSFallbackCandidates = []string{"223.5.5.5", "119.29.29.29"}
+var directDNSFallbackCandidates = []string{"223.5.5.5", "1.12.12.12"}
 
 type networkFingerprint struct {
 	IfIndex uint32
@@ -342,12 +435,17 @@ func resolveDirectDNSPlan(logger *Logger) autoDNSPlan {
 	case "physical-secondary":
 		sourceDesc = "其他网卡"
 	}
+	directType := directDNSTypeForRuntime(server)
 	if logger != nil && server != "" {
-		logger.Info("直连 DNS：%s（来源：%s）", server, sourceDesc)
+		protoLabel := strings.ToUpper(directType)
+		if directType == "https" {
+			protoLabel = "DoH"
+		}
+		logger.Info("直连 DNS：%s（协议：%s，来源：%s）", server, protoLabel, sourceDesc)
 	}
 	return autoDNSPlan{
 		Direct: dnsProbeCandidate{
-			Type:   "udp",
+			Type:   directType,
 			Server: server,
 		},
 		Remote:         remoteDNSCandidates[0],
